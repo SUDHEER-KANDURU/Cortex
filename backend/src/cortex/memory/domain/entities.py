@@ -88,8 +88,9 @@ class RepositorySummary:
         headline: str,
     ) -> None:
         """Update headline stats from a newly completed analysis."""
+        if self.last_job_id != job_id:
+            self.analysis_count += 1
         self.last_job_id = job_id
-        self.analysis_count += 1
         self.overall_score = overall_score
         self.overall_grade = overall_grade
         self.dominant_language = dominant_language

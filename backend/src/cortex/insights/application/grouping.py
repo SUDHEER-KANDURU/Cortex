@@ -34,7 +34,7 @@ _SIZE_COMPLEXITY_SIGNALS = {
 }
 
 
-def _concern_key(issue: CodeIssue) -> tuple[str, str, str]:
+def _concern_key(issue: CodeIssue) -> tuple[str, str, str, int]:
     """Group by (category-family, file, symbol).
 
     Size and complexity signals share a family so a function's CC + length
@@ -49,7 +49,7 @@ def _concern_key(issue: CodeIssue) -> tuple[str, str, str]:
         family = "size_complexity"
     else:
         family = issue.category.value
-    return (family, issue.file_path, issue.affected_symbol)
+    return (family, issue.file_path, issue.affected_symbol, issue.line_start)
 
 
 def _title_for(family: str, primary: CodeIssue, n_signals: int) -> str:
@@ -58,7 +58,7 @@ def _title_for(family: str, primary: CodeIssue, n_signals: int) -> str:
         return primary.title
     if family == "size_complexity":
         sym = primary.affected_symbol or "This unit"
-        return f"{sym} is doing too much"
+        return f"{sym}: related size and complexity signals"
     return primary.title
 
 
@@ -68,12 +68,12 @@ def group_into_concerns(issues: list[CodeIssue]) -> list[EngineeringConcern]:
     The strongest signal becomes the concern's primary framing; all signals
     are retained as evidence. Concern severity = max signal severity.
     """
-    buckets: dict[tuple[str, str, str], list[CodeIssue]] = defaultdict(list)
+    buckets: dict[tuple[str, str, str, int], list[CodeIssue]] = defaultdict(list)
     for i in issues:
         buckets[_concern_key(i)].append(i)
 
     concerns: list[EngineeringConcern] = []
-    for (family, _file, _sym), group in buckets.items():
+    for (family, _file, _sym, _line), group in buckets.items():
         # Primary = highest severity, then highest confidence, stable.
         primary = max(
             group,

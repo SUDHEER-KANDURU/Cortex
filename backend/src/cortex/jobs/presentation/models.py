@@ -2,22 +2,20 @@
 Request bodies, response shapes, and query filter models."""
 
 from datetime import datetime
-from pydantic import BaseModel, HttpUrl, field_validator
-from cortex.jobs.domain.entities import JobStatus, ArtifactType
+from pydantic import BaseModel, field_validator
+from shared.github_url import parse_github_url
+from cortex.jobs.domain.entities import Job, JobStatus, ArtifactType
 
 
 class JobCreateRequest(BaseModel):
-    repo_url: HttpUrl
+    repo_url: str
     artifact_type: ArtifactType
     options: dict[str, str] | None = None
 
     @field_validator("repo_url")
     @classmethod
-    def must_be_github(cls, v: HttpUrl) -> HttpUrl:
-        """Reject non-GitHub URLs at the model level."""
-        if "github.com" not in str(v):
-            raise ValueError("repo_url must be a GitHub repository URL")
-        return v
+    def must_be_github(cls, value: str) -> str:
+        return parse_github_url(value).display_url
 
 
 class JobResponse(BaseModel):
@@ -36,7 +34,7 @@ class JobResponse(BaseModel):
     model_config = {"from_attributes": True}
 
     @classmethod
-    def from_job(cls, job: "Job") -> "JobResponse":  # type: ignore[name-defined]
+    def from_job(cls, job: "Job") -> "JobResponse":
         """Build a response from a Job domain entity."""
         return cls(
             id=job.id,

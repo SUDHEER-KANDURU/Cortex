@@ -58,6 +58,34 @@ export default function VerifyEmailPage() {
       )
     : '';
 
+  // Verify the OTP code
+  const handleVerify = useCallback(async (code?: string) => {
+    const otpCode = code || otp.join('');
+    if (!email.trim()) {
+      setErrorMessage('Enter the email address for this account.');
+      return;
+    }
+    if (otpCode.length !== 6) {
+      setErrorMessage('Please enter all 6 digits.');
+      return;
+    }
+
+    setState('verifying');
+    try {
+      await authApi.verifyEmail(email.trim(), otpCode);
+      setState('success');
+      sessionStorage.removeItem('cortex_verify_email');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Verification failed.';
+      if (msg.toLowerCase().includes('expired')) {
+        setState('expired');
+      } else {
+        setState('error');
+      }
+      setErrorMessage(msg);
+    }
+  }, [email, otp]);
+
   // Handle OTP digit input
   const handleOtpChange = useCallback((index: number, value: string) => {
     // Only allow digits
@@ -79,7 +107,7 @@ export default function VerifyEmailPage() {
         handleVerify(code);
       }
     }
-  }, [otp]);
+  }, [otp, handleVerify]);
 
   // Handle paste (paste full OTP)
   const handlePaste = useCallback((e: React.ClipboardEvent) => {
@@ -91,7 +119,7 @@ export default function VerifyEmailPage() {
       inputRefs.current[5]?.focus();
       handleVerify(pasted);
     }
-  }, []);
+  }, [handleVerify]);
 
   // Handle backspace
   const handleKeyDown = useCallback((index: number, e: React.KeyboardEvent) => {
@@ -100,29 +128,7 @@ export default function VerifyEmailPage() {
     }
   }, [otp]);
 
-  // Verify the OTP code
-  const handleVerify = useCallback(async (code?: string) => {
-    const otpCode = code || otp.join('');
-    if (otpCode.length !== 6) {
-      setErrorMessage('Please enter all 6 digits.');
-      return;
-    }
 
-    setState('verifying');
-    try {
-      await authApi.verifyEmail(otpCode);
-      setState('success');
-      sessionStorage.removeItem('cortex_verify_email');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Verification failed.';
-      if (msg.toLowerCase().includes('expired')) {
-        setState('expired');
-      } else {
-        setState('error');
-      }
-      setErrorMessage(msg);
-    }
-  }, [otp]);
 
   // Resend verification email
   const handleResend = useCallback(async () => {
@@ -182,6 +188,18 @@ export default function VerifyEmailPage() {
                 {maskedEmail || 'your email address'}
               </p>
             </div>
+
+            <label className="block text-sm text-left">
+              Email address
+              <input
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={event => setEmail(event.target.value)}
+                disabled={state === 'verifying'}
+                className="mt-1 w-full rounded-md border bg-transparent p-2"
+              />
+            </label>
 
             {/* OTP Input */}
             <div className="flex justify-center gap-2" onPaste={handlePaste}>

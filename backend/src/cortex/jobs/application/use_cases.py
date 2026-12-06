@@ -10,6 +10,7 @@ from cortex.jobs.domain.interfaces import (
     AbstractJobService,
 )
 from shared.exceptions import NotFoundError, ValidationError
+from shared.github_url import parse_github_url
 import structlog
 
 logger = structlog.get_logger()
@@ -51,6 +52,8 @@ class JobService(AbstractJobService):
             updated = await self._repo.update_status(
                 job_id=job.id,
                 status=JobStatus.FAILED,
+                expected_statuses=(JobStatus.RUNNING,),
+                expected_updated_at=job.updated_at,
                 error_message=(
                     "Analysis stopped unexpectedly (no progress within the "
                     "expected time). Please retry."
@@ -58,6 +61,8 @@ class JobService(AbstractJobService):
             )
             logger.warning("job_reaped_stale_running", job_id=job.id)
             return updated
+        except ValidationError:
+            return await self._repo.get_by_id(job.id) or job
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("job_reap_failed", job_id=job.id, error=str(e))
             return job
@@ -77,12 +82,10 @@ class JobService(AbstractJobService):
         user_id: str | None = None,
     ) -> Job:
         """Validate, create, persist, and queue a new job."""
-        if "github.com" not in repo_url:
-            raise ValidationError(
-                f"repo_url must be a GitHub URL, got: {repo_url}"
-            )
-
-        repo_url = repo_url.rstrip("/")
+        try:
+            repo_url = parse_github_url(repo_url).display_url
+        except ValueError as error:
+            raise ValidationError(str(error)) from error
 
         job = Job(
             id=str(uuid.uuid4()),
@@ -115,7 +118,7 @@ class JobService(AbstractJobService):
         job = await self._repo.get_by_id(job_id)
         if not job:
             raise NotFoundError(f"Job not found: {job_id}")
-        if owner_id is not None and job.user_id is not None and job.user_id != owner_id:
+        if owner_id is not None and job.user_id != owner_id:
             raise NotFoundError(f"Job not found: {job_id}")
         # Watchdog: if this job has been "running" with no progress past the
         # timeout, its background task died — auto-fail it so the UI stops
@@ -154,6 +157,7 @@ class JobService(AbstractJobService):
         updated = await self._repo.update_status(
             job_id=job.id,
             status=JobStatus.CANCELLED,
+            expected_statuses=(JobStatus.PENDING, JobStatus.RUNNING),
         )
 
         logger.info("job_cancelled", job_id=job_id)
@@ -192,6 +196,7 @@ class JobService(AbstractJobService):
         updated = await self._repo.update_status(
             job_id=job_id,
             status=JobStatus.RUNNING,
+            expected_statuses=(JobStatus.PENDING,),
         )
 
         logger.info("job_running", job_id=job_id)
@@ -221,6 +226,7 @@ class JobService(AbstractJobService):
         updated = await self._repo.update_status(
             job_id=job_id,
             status=JobStatus.COMPLETED,
+            expected_statuses=(JobStatus.RUNNING,),
         )
 
         logger.info("job_completed", job_id=job_id)
@@ -229,6 +235,8 @@ class JobService(AbstractJobService):
     async def mark_failed(self, job_id: str, error: str) -> Job:
         """Called by the pipeline when processing fails."""
         job = await self.get(job_id)
+        if job.status == JobStatus.FAILED:
+            return job
 
         # Fix 13 — don't overwrite terminal non-failed states
         if job.status in {JobStatus.COMPLETED, JobStatus.CANCELLED}:
@@ -240,6 +248,7 @@ class JobService(AbstractJobService):
             job_id=job_id,
             status=JobStatus.FAILED,
             error_message=error,
+            expected_statuses=(JobStatus.PENDING, JobStatus.RUNNING),
         )
 
         logger.error("job_failed", job_id=job_id, error=error)

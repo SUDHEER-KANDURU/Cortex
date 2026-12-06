@@ -7,9 +7,7 @@ from pydantic import BaseModel
 from cortex.auth.domain.entities import User
 from cortex.auth.presentation.dependencies import get_current_user
 from cortex.chat.application.chat_service import ChatService
-from cortex.jobs.application.use_cases import JobService
-from cortex.jobs.infrastructure.dependencies import job_repository
-from shared.exceptions import NotFoundError
+from cortex.jobs.presentation.ownership import require_job_owner
 from shared.identity import resolve_identity
 from shared.rate_limit_response import rate_limit_response
 from shared.rate_limiters import get_chat_limiter
@@ -17,18 +15,6 @@ from shared.rate_limiters import get_chat_limiter
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 _service = ChatService()
-
-
-async def _verify_job_ownership(job_id: str, user: User) -> None:
-    """Raise 404 if the job doesn't exist or isn't owned by this user.
-
-    Chat is always scoped to a job the caller owns; this is the single
-    gate that keeps one account from chatting against another's analysis."""
-    job_service = JobService(job_repository)
-    try:
-        await job_service.get(job_id, owner_id=user.id)
-    except NotFoundError:
-        raise HTTPException(status_code=404, detail="Job not found")
 
 
 class ChatRequest(BaseModel):
@@ -61,7 +47,7 @@ async def create_session(
         return rate_limit_response(result)  # type: ignore[return-value]
 
     # The job must exist and belong to this user.
-    await _verify_job_ownership(job_id, user)
+    await require_job_owner(job_id, user)
 
     session = await _service.create_session(job_id, user_id=user.id)
     return SessionResponse(
@@ -94,7 +80,7 @@ async def stream_chat(
         return rate_limit_response(result)  # type: ignore[return-value]
 
     # The job must exist and belong to this user before we chat against it.
-    await _verify_job_ownership(request.job_id, user)
+    await require_job_owner(request.job_id, user)
 
     session = await _service.get_or_create_session(
         request.job_id, request.session_id, user_id=user.id

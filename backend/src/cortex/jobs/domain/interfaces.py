@@ -2,6 +2,7 @@
 Nothing in this file knows about databases, HTTP, or frameworks."""
 
 from abc import ABC, abstractmethod
+from datetime import datetime
 from cortex.jobs.domain.entities import Job, JobStatus, ArtifactType
 
 
@@ -54,6 +55,9 @@ class AbstractJobRepository(ABC):
         job_id: str,
         status: JobStatus,
         error_message: str | None = None,
+        *,
+        expected_statuses: tuple[JobStatus, ...],
+        expected_updated_at: datetime | None = None,
     ) -> Job:
         """Update a job's status and optionally record an error message.
         Returns the updated job. Raises NotFoundError if job doesn't exist."""

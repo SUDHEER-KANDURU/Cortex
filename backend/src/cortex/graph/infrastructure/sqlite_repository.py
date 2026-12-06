@@ -2,6 +2,7 @@
 Replaces InMemoryGraphRepository with real storage.
 Uses the shared SQLAlchemy async engine as jobs and artifacts."""
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -16,7 +17,7 @@ from cortex.graph.domain.entities import (
 )
 from cortex.graph.domain.interfaces import AbstractGraphRepository
 from cortex.schema.models import GraphNodeModel, GraphEdgeModel
-from shared.exceptions import InfrastructureError
+from shared.exceptions import InfrastructureError, ValidationError
 import structlog
 import json
 
@@ -110,9 +111,9 @@ class SQLiteGraphRepository(AbstractGraphRepository):
         )
 
     async def save_nodes_bulk(self, nodes: list[GraphNode]) -> None:
-        """Persist all nodes for a job using INSERT OR REPLACE.
+        """Persist all nodes for a job using ON CONFLICT DO UPDATE.
 
-        Uses raw SQL INSERT OR REPLACE (SQLite upsert) so the ORM identity
+        Uses raw SQL ON CONFLICT DO UPDATE (SQLite upsert) so the ORM identity
         map never interferes. Safe to call multiple times — retries just
         overwrite the previous attempt.
         """
@@ -135,12 +136,15 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                     }
                     for node in nodes
                 ]
-                # INSERT OR REPLACE — atomically upserts every row
+                # ON CONFLICT DO UPDATE — atomically upserts every row
                 await session.execute(
                     text(
-                        "INSERT OR REPLACE INTO graph_nodes "
+                        "INSERT INTO graph_nodes "
                         "(id, label, node_type, job_id, properties, created_at) "
-                        "VALUES (:id, :label, :node_type, :job_id, :properties, :created_at)"
+                        "VALUES (:id, :label, :node_type, :job_id, :properties, :created_at) "
+                        "ON CONFLICT(id) DO UPDATE SET label=excluded.label, "
+                        "node_type=excluded.node_type, properties=excluded.properties "
+                        "WHERE graph_nodes.job_id=excluded.job_id"
                     ),
                     rows,
                 )
@@ -157,7 +161,7 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                 )
 
     async def save_edges_bulk(self, edges: list[GraphEdge]) -> None:
-        """Persist all edges for a job using INSERT OR REPLACE.
+        """Persist all edges for a job using ON CONFLICT DO UPDATE.
 
         Same approach as save_nodes_bulk — raw SQL upsert, ORM-safe.
         """
@@ -182,9 +186,12 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                 ]
                 await session.execute(
                     text(
-                        "INSERT OR REPLACE INTO graph_edges "
+                        "INSERT INTO graph_edges "
                         "(id, source_id, target_id, relationship, job_id, properties, created_at) "
-                        "VALUES (:id, :source_id, :target_id, :relationship, :job_id, :properties, :created_at)"
+                        "VALUES (:id, :source_id, :target_id, :relationship, :job_id, :properties, :created_at) "
+                        "ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, "
+                        "target_id=excluded.target_id, relationship=excluded.relationship, "
+                        "properties=excluded.properties WHERE graph_edges.job_id=excluded.job_id"
                     ),
                     rows,
                 )
@@ -203,29 +210,31 @@ class SQLiteGraphRepository(AbstractGraphRepository):
     async def save_node(self, node: GraphNode) -> GraphNode:
         async with self._session_factory() as session:
             try:
-                # Check if node already exists — update if so
-                result = await session.execute(
-                    select(GraphNodeModel).where(
-                        GraphNodeModel.id == node.id
-                    )
+                table = GraphNodeModel.__table__
+                statement = insert(table).values(
+                    id=node.id, label=node.label, node_type=node.node_type.value,
+                    job_id=node.job_id, properties=node.properties, created_at=node.created_at,
                 )
-                existing = result.scalar_one_or_none()
-
-                if existing:
-                    existing.label = node.label
-                    existing.node_type = node.node_type.value
-                    existing.properties = node.properties
-                else:
-                    model = _node_to_model(node)
-                    session.add(model)
-
+                result = await session.execute(statement.on_conflict_do_update(
+                    index_elements=[table.c.id],
+                    set_={
+                        "label": statement.excluded.label,
+                        "node_type": statement.excluded.node_type,
+                        "properties": statement.excluded.properties,
+                    },
+                    where=table.c.job_id == node.job_id,
+                ))
+                if result.rowcount != 1:
+                    raise ValidationError("Node ID is already assigned to another job")
                 await session.commit()
                 return node
+            except ValidationError:
+                raise
             except Exception as e:
                 await session.rollback()
                 raise InfrastructureError(
                     f"Failed to save node {node.id}: {e}"
-                )
+                ) from e
 
     async def save_edge(self, edge: GraphEdge) -> GraphEdge:
         async with self._session_factory() as session:
@@ -237,12 +246,16 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                 )
                 existing = result.scalar_one_or_none()
 
+                if existing and existing.job_id != edge.job_id:
+                    raise ValidationError("Edge ID is already assigned to another job")
                 if not existing:
                     model = _edge_to_model(edge)
                     session.add(model)
                     await session.commit()
 
                 return edge
+            except ValidationError:
+                raise
             except Exception as e:
                 await session.rollback()
                 raise InfrastructureError(

@@ -237,7 +237,21 @@ def client(monkeypatch):
         "get_edges_by_job",
         AsyncMock(side_effect=_edges_by_job),
     )
-    return TestClient(create_app())
+    from types import SimpleNamespace
+
+    from cortex.auth.presentation.dependencies import get_current_user
+    from cortex.jobs.presentation import ownership
+
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="owner")
+    monkeypatch.setattr(
+        ownership.job_repository,
+        "get_by_id",
+        AsyncMock(side_effect=lambda job_id: SimpleNamespace(
+            id=job_id, user_id="owner", status=None,
+        ) if job_id == _JOB else None),
+    )
+    return TestClient(app)
 
 
 def test_api_scoped_explain_ok(client):

@@ -1,0 +1,4 @@
+services:
+  api:
+    environment:
+      ALLOW_INSECURE_JWT_SECRET: "${ALLOW_INSECURE_JWT_SECRET:-false}"

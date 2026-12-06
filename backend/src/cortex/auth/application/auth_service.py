@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
 import secrets
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -29,6 +32,9 @@ from cortex.config import Settings
 from shared.exceptions import CortexError
 
 logger = structlog.get_logger()
+MAX_CODE_ATTEMPTS = 5
+INVALID_CODE = "The code is invalid or expired. Request a new code if needed."
+
 
 # ── Password hashing ────────────────────────────────────────────────────────
 
@@ -126,16 +132,16 @@ class AuthService:
         user = await self._users.create(user)
 
         # Create verification token
-        token = await self._create_verification_token(user.id)
+        code = await self._create_verification_token(user.id)
         logger.info("user_registered", user_id=user.id, email=user.email)
 
         # Send verification email (non-blocking — don't fail registration if email fails)
-        if self._email:
-            await self._email.send_verification_email(
-                to_email=user.email, name=user.name, token=token.token
-            )
+        await self._safe_send(
+            "send_verification_email",
+            to_email=user.email, name=user.name, token=code,
+        )
 
-        return user, token.token
+        return user, code
 
     # ── Login ────────────────────────────────────────────────────────────
 
@@ -153,78 +159,47 @@ class AuthService:
         if not user.is_verified:
             raise AccountNotVerifiedError()
 
-        tokens = self._create_token_pair(user.id, user.email)
+        tokens = self._create_token_pair(user)
         logger.info("user_logged_in", user_id=user.id)
         return tokens
 
     # ── Email Verification ───────────────────────────────────────────────
 
-    async def verify_email(self, token_str: str) -> User:
-        """Verify user email with the provided token."""
-        token = await self._verifications.get_by_token(token_str)
-        if not token:
-            raise InvalidTokenError("Verification token not found.")
-
-        if token.used:
-            raise InvalidTokenError("This verification link has already been used.")
-
-        now = datetime.now(timezone.utc)
-        expires = token.expires_at if token.expires_at.tzinfo else token.expires_at.replace(tzinfo=timezone.utc)
-        if now > expires:
-            raise InvalidTokenError("Verification link has expired. Please request a new one.")
-
-        # Mark token used
-        await self._verifications.mark_used(token.id)
-
-        # Activate user
-        user = await self._users.get_by_id(token.user_id)
-        if not user:
-            raise InvalidTokenError("User not found.")
-
-        updated_user = User(
-            id=user.id,
-            name=user.name,
-            email=user.email,
-            hashed_password=user.hashed_password,
-            is_active=user.is_active,
-            is_verified=True,
-            organization=user.organization,
-            role=user.role,
-            phone=user.phone,
-            date_of_birth=user.date_of_birth,
-            gender=user.gender,
-            created_at=user.created_at,
-            updated_at=datetime.now(timezone.utc),
-        )
-        updated_user = await self._users.update(updated_user)
-        logger.info("email_verified", user_id=user.id)
-        return updated_user
-
-    async def resend_verification(self, email: str) -> str:
-        """Resend verification email. Returns new token."""
-        email_lower = email.lower().strip()
-        user = await self._users.get_by_email(email_lower)
-        if not user:
-            # Don't reveal if email exists
-            raise InvalidTokenError("If this email is registered, a verification link will be sent.")
-
-        if user.is_verified:
-            raise InvalidTokenError("Email is already verified.")
-
-        # Invalidate old tokens and create new
-        await self._verifications.invalidate_for_user(user.id)
-        token = await self._create_verification_token(user.id)
-        logger.info("verification_resent", user_id=user.id)
-
-        # Send verification email
-        if self._email:
-            await self._email.send_verification_email(
-                to_email=user.email, name=user.name, token=token.token
+    async def _safe_send(self, method: str, **kwargs: object) -> None:
+        """Invoke an EmailService method; a mail failure must never crash the
+        auth flow (registration, resend, forgot/change-password). The email
+        service already swallows SMTP errors and returns False; this guard also
+        covers unexpected exceptions so account-existence leaks stay impossible.
+        """
+        if not self._email:
+            return
+        try:
+            await getattr(self._email, method)(**kwargs)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "email_service_unexpected_failure",
+                method=method,
+                error_type=type(exc).__name__,
             )
 
-        return token.token
+    async def verify_email(self, email: str, token_str: str) -> User:
+        user = await self._users.get_by_email(email.lower().strip())
+        if user is None or not await self._verifications.consume(
+            user.id, self._digest_for(user.id, "verify", token_str), MAX_CODE_ATTEMPTS,
+        ):
+            raise InvalidTokenError(INVALID_CODE)
+        return await self._users.update(replace(user, is_verified=True))
 
-    # ── Forgot / Reset Password ──────────────────────────────────────────
+    async def resend_verification(self, email: str) -> str | None:
+        user = await self._users.get_by_email(email.lower().strip())
+        if user is None or user.is_verified or not user.is_active:
+            return None
+        code = await self._create_verification_token(user.id)
+        await self._safe_send(
+            "send_verification_email",
+            to_email=user.email, name=user.name, token=code,
+        )
+        return code
 
     async def forgot_password(self, email: str) -> str | None:
         """Create a password reset token. Returns token or None if email not found."""
@@ -234,71 +209,36 @@ class AuthService:
             # Don't reveal if email exists — return None silently
             return None
 
-        await self._resets.invalidate_for_user(user.id)
-        token = await self._create_reset_token(user.id)
-        logger.info("password_reset_requested", user_id=user.id)
-
-        # Send password reset email
-        if self._email:
-            await self._email.send_password_reset_email(
-                to_email=user.email, name=user.name, token=token.token
-            )
-
-        return token.token
-
-    async def reset_password(self, token_str: str, new_password: str) -> User:
-        """Reset password using a valid reset token."""
-        token = await self._resets.get_by_token(token_str)
-        if not token:
-            raise InvalidTokenError("Reset token not found.")
-
-        if token.used:
-            raise InvalidTokenError("This reset link has already been used.")
-
-        now = datetime.now(timezone.utc)
-        expires = token.expires_at if token.expires_at.tzinfo else token.expires_at.replace(tzinfo=timezone.utc)
-        if now > expires:
-            raise InvalidTokenError("Reset link has expired. Please request a new one.")
-
-        await self._resets.mark_used(token.id)
-
-        user = await self._users.get_by_id(token.user_id)
-        if not user:
-            raise InvalidTokenError("User not found.")
-
-        updated_user = User(
-            id=user.id,
-            name=user.name,
-            email=user.email,
-            hashed_password=hash_password(new_password),
-            is_active=user.is_active,
-            is_verified=user.is_verified,
-            organization=user.organization,
-            role=user.role,
-            phone=user.phone,
-            date_of_birth=user.date_of_birth,
-            gender=user.gender,
-            created_at=user.created_at,
-            updated_at=datetime.now(timezone.utc),
+        code = await self._create_reset_token(user.id, "reset")
+        await self._safe_send(
+            "send_password_reset_email",
+            to_email=user.email, name=user.name, token=code,
         )
-        updated_user = await self._users.update(updated_user)
-        logger.info("password_reset_completed", user_id=user.id)
-        return updated_user
+        return code
+
+    async def reset_password(self, email: str, token_str: str, new_password: str) -> User:
+        user = await self._users.get_by_email(email.lower().strip())
+        if user is None:
+            raise InvalidTokenError(INVALID_CODE)
+        return await self._apply_password_change(user, token_str, new_password, "reset")
 
     # ── Token Utilities ──────────────────────────────────────────────────
 
-    def _create_token_pair(self, user_id: str, email: str) -> TokenPair:
+    def _create_token_pair(self, user: User) -> TokenPair:
         now = datetime.now(timezone.utc)
 
         access_payload = {
-            "sub": user_id,
-            "email": email,
+            "sub": user.id,
+            "ver": user.token_version,
+            "email": user.email,
             "type": "access",
             "exp": now + timedelta(minutes=self._settings.access_token_expire_minutes),
             "iat": now,
         }
         refresh_payload = {
-            "sub": user_id,
+            "sub": user.id,
+            "ver": user.token_version,
+            "email": user.email,
             "type": "refresh",
             "exp": now + timedelta(days=self._settings.refresh_token_expire_days),
             "iat": now,
@@ -324,54 +264,68 @@ class AuthService:
         except JWTError:
             raise InvalidTokenError("Token is invalid or has expired.")
 
-    def refresh_tokens(self, refresh_token_str: str) -> TokenPair:
-        """Use a refresh token to get a new token pair."""
+    async def _refresh_user(self, refresh_token_str: str) -> User:
         try:
             payload = jwt.decode(
-                refresh_token_str,
-                self._settings.jwt_secret,
+                refresh_token_str, self._settings.jwt_secret,
                 algorithms=[self._settings.jwt_algorithm],
             )
-            if payload.get("type") != "refresh":
-                raise InvalidTokenError("Invalid token type.")
-            user_id = payload["sub"]
-            # Generate new pair (email not in refresh token, use empty)
-            return self._create_token_pair(user_id, payload.get("email", ""))
-        except JWTError:
-            raise InvalidTokenError("Refresh token is invalid or has expired.")
+        except JWTError as error:
+            raise InvalidTokenError() from error
+        if payload.get("type") != "refresh" or not isinstance(payload.get("sub"), str):
+            raise InvalidTokenError()
+        user = await self._users.get_by_id(payload["sub"])
+        if user is None or not user.is_active or payload.get("ver") != user.token_version:
+            raise InvalidTokenError()
+        return user
 
-    async def _create_verification_token(self, user_id: str) -> EmailVerificationToken:
-        # Generate a 6-digit OTP code
-        otp_code = f"{secrets.randbelow(1000000):06d}"
-        token = EmailVerificationToken(
-            id=str(uuid.uuid4()),
-            user_id=user_id,
-            token=otp_code,
+    async def refresh_tokens(self, refresh_token_str: str) -> TokenPair:
+        return self._create_token_pair(await self._refresh_user(refresh_token_str))
+
+    async def logout(self, refresh_token_str: str, user: User | None = None) -> None:
+        user = user or await self._refresh_user(refresh_token_str)
+        await self._users.revoke_tokens(user.id, user.token_version)
+
+    def _digest_for(self, user_id: str, purpose: str, code: str) -> Callable[[str], str]:
+        key = hmac.digest(self._settings.jwt_secret.encode(), b"cortex-auth-code-v1", "sha256")
+
+        def digest(token_id: str) -> str:
+            message = f"{purpose}:{user_id}:{token_id}:{code}".encode()
+            return hmac.digest(key, message, "sha256").hex()
+
+        return digest
+
+    async def _create_verification_token(self, user_id: str) -> str:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        token_id = str(uuid.uuid4())
+        await self._verifications.create(EmailVerificationToken(
+            id=token_id, user_id=user_id,
+            token=self._digest_for(user_id, "verify", code)(token_id),
             expires_at=datetime.now(timezone.utc)
             + timedelta(hours=self._settings.verification_token_expire_hours),
-            used=False,
-        )
-        return await self._verifications.create(token)
+        ))
+        return code
 
-    async def _create_reset_token(self, user_id: str) -> PasswordResetToken:
-        # Generate a 6-digit OTP code
-        otp_code = f"{secrets.randbelow(1000000):06d}"
-        token = PasswordResetToken(
-            id=str(uuid.uuid4()),
-            user_id=user_id,
-            token=otp_code,
+    async def _create_reset_token(self, user_id: str, purpose: str) -> str:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        token_id = str(uuid.uuid4())
+        await self._resets.create(PasswordResetToken(
+            id=token_id, user_id=user_id, purpose=purpose,
+            token=self._digest_for(user_id, purpose, code)(token_id),
             expires_at=datetime.now(timezone.utc)
             + timedelta(hours=self._settings.password_reset_token_expire_hours),
-            used=False,
-        )
-        return await self._resets.create(token)
+        ))
+        return code
 
     async def get_user_by_id(self, user_id: str) -> User | None:
         return await self._users.get_by_id(user_id)
 
     async def delete_account(self, user_id: str) -> None:
         """Permanently delete a user account from the database."""
-        await self._users.delete(user_id)
+        user = await self._users.get_by_id(user_id)
+        if user is not None:
+            await self._users.revoke_tokens(user.id, user.token_version)
+            await self._users.delete(user_id)
 
     # ── Profile Update ───────────────────────────────────────────────────
 
@@ -417,54 +371,22 @@ class AuthService:
         if not user:
             raise InvalidTokenError("User not found.")
 
-        # Reuse the password reset token infrastructure
-        await self._resets.invalidate_for_user(user.id)
-        token = await self._create_reset_token(user.id)
-
-        if self._email:
-            await self._email.send_verification_email(
-                to_email=user.email, name=user.name, token=token.token
-            )
-        logger.info("password_change_otp_sent", user_id=user.id)
+        code = await self._create_reset_token(user.id, "change")
+        await self._safe_send(
+            "send_password_change_email",
+            to_email=user.email, name=user.name, token=code,
+        )
 
     async def change_password(self, user_id: str, code: str, new_password: str) -> User:
-        """Verify OTP and change password for the authenticated user."""
-        token = await self._resets.get_by_token(code)
-        if not token:
-            raise InvalidTokenError("Invalid verification code.")
-
-        if token.used:
-            raise InvalidTokenError("This code has already been used.")
-
-        if token.user_id != user_id:
-            raise InvalidTokenError("Invalid verification code.")
-
-        now = datetime.now(timezone.utc)
-        expires = token.expires_at if token.expires_at.tzinfo else token.expires_at.replace(tzinfo=timezone.utc)
-        if now > expires:
-            raise InvalidTokenError("Code has expired. Please request a new one.")
-
-        await self._resets.mark_used(token.id)
-
         user = await self._users.get_by_id(user_id)
-        if not user:
-            raise InvalidTokenError("User not found.")
+        if user is None:
+            raise InvalidTokenError(INVALID_CODE)
+        return await self._apply_password_change(user, code, new_password, "change")
 
-        updated_user = User(
-            id=user.id,
-            name=user.name,
-            email=user.email,
-            hashed_password=hash_password(new_password),
-            is_active=user.is_active,
-            is_verified=user.is_verified,
-            organization=user.organization,
-            role=user.role,
-            phone=user.phone,
-            date_of_birth=user.date_of_birth,
-            gender=user.gender,
-            created_at=user.created_at,
-            updated_at=datetime.now(timezone.utc),
-        )
-        updated_user = await self._users.update(updated_user)
-        logger.info("password_changed", user_id=user.id)
-        return updated_user
+    async def _apply_password_change(self, user: User, code: str, new_password: str, purpose: str) -> User:
+        if not await self._resets.consume(
+            user.id, self._digest_for(user.id, purpose, code), MAX_CODE_ATTEMPTS, purpose,
+        ):
+            raise InvalidTokenError(INVALID_CODE)
+        await self._users.set_password(user.id, hash_password(new_password))
+        return await self._users.get_by_id(user.id) or user

@@ -33,6 +33,14 @@ TERMINAL_STATUSES = {
     JobStatus.CANCELLED,
 }
 
+STATUS_PREDECESSORS = {
+    JobStatus.PENDING: frozenset(),
+    JobStatus.RUNNING: frozenset({JobStatus.PENDING}),
+    JobStatus.COMPLETED: frozenset({JobStatus.RUNNING}),
+    JobStatus.FAILED: frozenset({JobStatus.PENDING, JobStatus.RUNNING}),
+    JobStatus.CANCELLED: frozenset({JobStatus.PENDING, JobStatus.RUNNING}),
+}
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)

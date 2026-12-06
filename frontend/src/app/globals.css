@@ -632,11 +632,11 @@
 }
 /* Landing — richest atmosphere, lightest scrim. Same near-black base. */
 html[data-ambient='landing'] {
-  --amb-scrim:  0.16;
-  --amb-base-1: #0b0a0d;
-  --amb-base-2: #08080b;
-  --amb-base-3: #070709;
-  --amb-base-4: #050506;
+  --amb-scrim:  0.05;
+  --amb-base-1: #181e1c;
+  --amb-base-2: #141918;
+  --amb-base-3: #131817;
+  --amb-base-4: #111615;
 }
 /* Dashboard shell — restrained but still visibly alive. */
 html[data-ambient='app'] {

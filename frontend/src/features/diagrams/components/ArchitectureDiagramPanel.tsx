@@ -84,6 +84,24 @@ export default function ArchitectureDiagramPanel({ jobId }: ArchitectureDiagramP
   }
 
   return (
+    <>
+    {data.level === 'system' && (
+      <div>
+        <p>Layer labels and color cues are inferred from repository structure.</p>
+        {!!(data.omittedNodes || data.omittedEdges) && (
+          <p>{data.omittedNodes ?? 0} modules and {data.omittedEdges ?? 0} dependencies are outside this view.</p>
+        )}
+        <label>
+          Browse modules{' '}
+          <select value="" onChange={event => drillToModule(event.target.value)}>
+            <option value="" disabled>Choose a module</option>
+            {data.drilldownTargets.filter(target => target.type === 'module').map(target => (
+              <option key={target.id} value={target.label}>{target.label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+    )}
     <div style={{
       width: '100%',
       height: 'clamp(400px, 65vh, 600px)',
@@ -102,5 +120,6 @@ export default function ArchitectureDiagramPanel({ jobId }: ArchitectureDiagramP
         onGoModule={goToModule}
       />
     </div>
+    </>
   );
 }

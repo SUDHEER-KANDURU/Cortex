@@ -11,8 +11,10 @@ from cortex.auth.application.auth_service import (
     InvalidCredentialsError,
     InvalidTokenError,
 )
+from cortex.auth.domain.entities import User
 from cortex.auth.infrastructure.dependencies import get_auth_service
 from cortex.auth.presentation.dependencies import get_current_user as _get_current_user
+from cortex.auth.presentation.dependencies import get_current_user_optional
 from shared.identity import resolve_ip_identity
 from shared.rate_limit_response import rate_limit_response
 from shared.rate_limiters import (
@@ -58,7 +60,8 @@ class TokenResponse(BaseModel):
 
 
 class VerifyEmailRequest(BaseModel):
-    code: str = Field(..., min_length=6, max_length=6)
+    email: EmailStr
+    code: str = Field(..., pattern=r"^[0-9]{6}$")
 
 
 class ResendVerificationRequest(BaseModel):
@@ -70,7 +73,8 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    code: str = Field(..., min_length=6, max_length=6)
+    email: EmailStr
+    code: str = Field(..., pattern=r"^[0-9]{6}$")
     password: str = Field(..., min_length=8, max_length=128)
 
 
@@ -127,10 +131,9 @@ async def login(
     auth: AuthService = Depends(get_auth_service),
 ):
     """Authenticate and receive JWT tokens."""
-    # Rate limit BEFORE password hashing to prevent brute-force
-    ip_identity = resolve_ip_identity(http_request)
+    account = str(body.email).strip().casefold()
     limiter = get_login_limiter()
-    result = await limiter.check(ip_identity)
+    result = await limiter.check(f"{resolve_ip_identity(http_request)}:account:{account}")
     if not result.allowed:
         return rate_limit_response(result)  # type: ignore[return-value]
 
@@ -155,7 +158,7 @@ async def verify_email(
 ):
     """Verify user email with the provided token."""
     try:
-        user = await auth.verify_email(token_str=body.code)
+        user = await auth.verify_email(email=body.email, token_str=body.code)
         return UserResponse(
             id=user.id,
             name=user.name,
@@ -186,16 +189,8 @@ async def resend_verification(
     if not result.allowed:
         return rate_limit_response(result)  # type: ignore[return-value]
 
-    try:
-        # Token is emailed + persisted inside the service; the return value
-        # is not needed here.
-        await auth.resend_verification(email=body.email)
-        return MessageResponse(
-            message="Verification code sent. Please check your inbox.",
-        )
-    except InvalidTokenError as e:
-        # Still return success-like response to not reveal email existence
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    await auth.resend_verification(email=body.email)
+    return MessageResponse(message="If this email is registered, a verification code has been sent.")
 
 
 @router.post("/forgot-password", response_model=MessageResponse)
@@ -228,7 +223,7 @@ async def reset_password(
 ):
     """Reset password using a valid reset token."""
     try:
-        await auth.reset_password(token_str=body.code, new_password=body.password)
+        await auth.reset_password(email=body.email, token_str=body.code, new_password=body.password)
         return MessageResponse(message="Password has been reset successfully.")
     except InvalidTokenError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -241,13 +236,26 @@ async def refresh_token(
 ):
     """Get a new token pair using a refresh token."""
     try:
-        tokens = auth.refresh_tokens(refresh_token_str=body.refresh_token)
+        tokens = await auth.refresh_tokens(refresh_token_str=body.refresh_token)
         return TokenResponse(
             access_token=tokens.access_token,
             refresh_token=tokens.refresh_token,
         )
     except InvalidTokenError as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    body: RefreshTokenRequest,
+    user: User | None = Depends(get_current_user_optional),
+    auth: AuthService = Depends(get_auth_service),
+) -> None:
+    """Revoke the session and any other tokens for the same account version."""
+    try:
+        await auth.logout(body.refresh_token, user=user)
+    except InvalidTokenError:
+        pass
 
 
 @router.get("/me", response_model=UserResponse)
@@ -331,7 +339,7 @@ class RequestPasswordChangeRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     """Step 2: Submit OTP + new password."""
-    code: str = Field(..., min_length=6, max_length=6)
+    code: str = Field(..., pattern=r"^[0-9]{6}$")
     new_password: str = Field(..., min_length=8, max_length=128)
 
 

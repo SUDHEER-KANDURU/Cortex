@@ -266,6 +266,11 @@ class GraphBuildStage(AbstractPipelineStage):
                 skipped_files=context.skipped_files,
             )
 
+            for node in graph_result.nodes:
+                if node.node_type.value == "Repository":
+                    node.properties["files_skipped_before_parse"] = len(context.skipped_files)
+                    break
+
             # Persist graph to SQLite using bulk inserts — one transaction
             # for all nodes, one for all edges. This replaces the previous
             # per-node/per-edge loop that issued thousands of round-trips.

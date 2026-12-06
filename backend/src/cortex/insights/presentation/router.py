@@ -1,6 +1,6 @@
 """Insights API router — engineering health and code quality metrics."""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import PlainTextResponse
 
 from cortex.insights.application.engine import InsightsEngine
@@ -12,7 +12,9 @@ import structlog
 
 logger = structlog.get_logger()
 
-router = APIRouter(prefix="/insights", tags=["insights"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/insights", tags=["insights"], dependencies=[Depends(require_job_owner)])
 
 _settings = get_settings()
 _graph_repo = SQLiteGraphRepository(_settings.database_url)

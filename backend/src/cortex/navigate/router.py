@@ -30,11 +30,13 @@ from cortex.navigate.service import NavigateService
 from cortex.reasoning.application.explainer import CortexExplainer
 from cortex.reasoning.application.scoped_explanation import ScopedExplanationProducer
 from cortex.reasoning.domain.answer import CortexAnswer
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 
 logger = structlog.get_logger()
 
-router = APIRouter(prefix="/navigate", tags=["navigate"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/navigate", tags=["navigate"], dependencies=[Depends(require_job_owner)])
 
 _service = NavigateService()
 _explainer = CortexExplainer()

@@ -253,7 +253,7 @@ class ContextRetriever:
             # Step 7: Repository memory
             if budget_remaining > 500:
                 memory_context = await self._retrieve_memory_context(
-                    repo_url, question
+                    repo_url, question, job_id
                 )
                 if memory_context:
                     truncated = memory_context[:budget_remaining]
@@ -884,10 +884,10 @@ class ContextRetriever:
         return "\n".join(lines)
 
     async def _retrieve_memory_context(
-        self, repo_url: str | None, question: str
+        self, repo_url: str | None, question: str, job_id: str | None
     ) -> str:
         """Search durable facts from prior analyses."""
-        if not repo_url:
+        if not repo_url or not job_id:
             return ""
 
         keywords = self._extract_keywords(question)
@@ -895,8 +895,13 @@ class ContextRetriever:
             return ""
 
         try:
+            from cortex.jobs.infrastructure.dependencies import job_repository
+
+            job = await job_repository.get_by_id(job_id)
+            if not job or job.user_id is None:
+                return ""
             facts = await memory_repository.search_facts(
-                keywords, repo_url=repo_url, limit=4
+                keywords, repo_url=repo_url, limit=4, owner_id=job.user_id
             )
         except Exception:
             return ""

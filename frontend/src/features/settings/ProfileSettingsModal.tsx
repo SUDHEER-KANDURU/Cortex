@@ -20,7 +20,7 @@ interface ProfileSettingsModalProps {
 type Tab = 'profile' | 'security';
 
 export function ProfileSettingsModal({ open, onClose }: ProfileSettingsModalProps) {
-  const { user, updateUser } = useAuth();
+  const { user, updateUser, refreshUser } = useAuth();
   const [tab, setTab] = useState<Tab>('profile');
 
   // Profile form state
@@ -175,12 +175,13 @@ export function ProfileSettingsModal({ open, onClose }: ProfileSettingsModalProp
       setOtp(['', '', '', '', '', '']);
       setNewPassword('');
       setConfirmPassword('');
+      await refreshUser();
     } catch (err: unknown) {
       setPwErr(err instanceof Error ? err.message : 'Failed to change password.');
     } finally {
       setPwSubmitting(false);
     }
-  }, [otp, newPassword, confirmPassword]);
+  }, [otp, newPassword, confirmPassword, refreshUser]);
 
   const inputStyle: React.CSSProperties = {
     width: '100%', height: 44, borderRadius: 10, padding: '0 12px 0 38px',

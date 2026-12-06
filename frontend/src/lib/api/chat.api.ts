@@ -3,9 +3,7 @@
 // =============================================================================
 
 import { apiClient } from './client';
-import { getAccessToken } from '../auth/token-storage';
-
-const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
+import { refreshSession } from '../auth/auth-interceptor';
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -67,20 +65,19 @@ export function streamChat(
     session_id: sessionId,
   });
 
-  // The stream endpoint requires auth, but EventSource/fetch here bypasses
-  // the axios auth interceptor — so attach the bearer token manually.
-  const token = getAccessToken();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-
-  fetch(`${BASE_URL}/api/v1/chat/stream`, {
+  const connect = () => fetch('/api/v1/chat/stream', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body,
     signal: controller.signal,
-  })
+  });
+
+  connect()
+    .then(async response => {
+      if (response.status !== 401) return response;
+      await refreshSession();
+      return connect();
+    })
     .then(async (response) => {
       if (!response.ok) {
         const err = await response.text();
@@ -97,49 +94,47 @@ export function streamChat(
       const decoder = new TextDecoder();
       let buffer = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const jsonStr = line.slice(6).trim();
-          if (!jsonStr) continue;
-
-          try {
-            const event = JSON.parse(jsonStr);
-            switch (event.type) {
-              case 'session':
-                callbacks.onSessionId(event.session_id);
-                break;
-              case 'chunk':
-                callbacks.onChunk(event.text);
-                break;
-              case 'done':
-                callbacks.onDone();
-                break;
-              case 'error':
-                callbacks.onError(event.message);
-                break;
-            }
-          } catch {
-            // Skip malformed JSON chunks
-          }
+      function dispatch(line: string): boolean {
+        if (!line.startsWith('data:')) return false;
+        let event;
+        try {
+          event = JSON.parse(line.slice(5).trim());
+        } catch {
+          return false;
         }
+        switch (event?.type) {
+          case 'session':
+            callbacks.onSessionId(event.session_id);
+            break;
+          case 'chunk':
+            callbacks.onChunk(event.text);
+            break;
+          case 'done':
+            callbacks.onDone();
+            return true;
+          case 'error':
+            callbacks.onError(event.message);
+            return true;
+        }
+        return false;
       }
 
-      // Process remaining buffer
-      if (buffer.startsWith('data: ')) {
-        try {
-          const event = JSON.parse(buffer.slice(6).trim());
-          if (event.type === 'done') callbacks.onDone();
-        } catch {
-          // ignore
+      try {
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (controller.signal.aborted) return;
+          buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          if (lines.some(dispatch)) return;
+          if (done) {
+            if (!dispatch(buffer)) callbacks.onError('The chat stream ended before it completed.');
+            return;
+          }
         }
+      } finally {
+        void reader.cancel().catch(() => {});
+        reader.releaseLock();
       }
     })
     .catch((err) => {

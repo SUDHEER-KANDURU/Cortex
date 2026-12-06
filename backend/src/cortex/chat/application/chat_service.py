@@ -89,7 +89,7 @@ class ChatService:
         session = await self._repo.get_session(session_id)
         if session is None:
             return None
-        if owner_id is not None and session.user_id is not None and session.user_id != owner_id:
+        if owner_id is not None and session.user_id != owner_id:
             return None
         return session
 
@@ -105,11 +105,7 @@ class ChatService:
         session = await self._repo.get_session(session_id)
         if session is None:
             return False
-        if (
-            owner_id is not None
-            and session.user_id is not None
-            and session.user_id != owner_id
-        ):
+        if owner_id is not None and session.user_id != owner_id:
             return False
         deleted = await self._repo.delete_session(session_id)
         if deleted:
@@ -129,10 +125,8 @@ class ChatService:
         user; otherwise a fresh session is created for this user."""
         if session_id:
             existing = await self._repo.get_session(session_id)
-            if existing and (
-                user_id is None
-                or existing.user_id is None
-                or existing.user_id == user_id
+            if existing and existing.job_id == job_id and (
+                user_id is None or existing.user_id == user_id
             ):
                 return existing
         return await self.create_session(job_id, user_id=user_id)
@@ -178,7 +172,10 @@ class ChatService:
         # Stream response
         full_response = []
 
-        if self._use_nim:
+        from cortex.reasoning.application.question_answer import INVESTIGATIVE_INTENTS
+
+        use_nim = self._use_nim and getattr(cortex_answer, "intent", None) not in INVESTIGATIVE_INTENTS
+        if use_nim:
             # NIM REFINES the Cortex draft — it does not author facts.
             messages = [
                 {"role": "system", "content": REFINE_SYSTEM_PROMPT},
@@ -259,7 +256,7 @@ class ChatService:
             session_id=session.id,
             job_id=session.job_id,
             response_length=len(complete),
-            used_nim=self._use_nim,
+            used_nim=use_nim,
             used_memory=bool(repo_url),
         )
 
@@ -396,6 +393,16 @@ class ChatService:
         understanding = reasoner.understand(
             job_id=job_id, repo_url=repo_url, nodes=nodes, edges=edges
         )
+        from cortex.reasoning.application.question_answer import INVESTIGATIVE_INTENTS, investigate
+
+        request = question.casefold()
+        if "api spec" in request or "interview prep" in request:
+            from cortex.reasoning.application.producers import ApiSpecProducer, InterviewPrepProducer
+
+            producer_type = ApiSpecProducer if "api spec" in request else InterviewPrepProducer
+            return producer_type(understanding, nodes=nodes, edges=edges).produce()
+        if intent.value in INVESTIGATIVE_INTENTS:
+            return investigate(intent.value, question, understanding, nodes, edges)
         producer = self._select_producer(intent, understanding, nodes, edges)
         return producer.produce()
 

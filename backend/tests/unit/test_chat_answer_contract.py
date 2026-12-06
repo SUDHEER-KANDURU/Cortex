@@ -339,3 +339,27 @@ def test_nim_reword_keeps_original_facts(monkeypatch) -> None:
     draft_msg = captured["messages"][-1]["content"]
     assert "DRAFT ANSWER" in draft_msg
     assert "evidence:" in draft_msg
+
+
+def test_repository_investigation_rejects_unknown_citations():
+    from cortex.reasoning.domain.answer import validate_answer
+
+    answer = CortexAnswer("debugging", "Debugging", "", [
+        AnswerSection("Calls", [Claim("Unsupported claim", Epistemic.FACT, [
+            Evidence("missing.py", line_start=42, node_id="wrong-node"),
+        ])]),
+    ])
+    errors = validate_answer(answer, source_files={"known.py": 10}, node_files={"actual": "known.py"})
+    assert any("unknown file" in error for error in errors)
+    assert any("outside the evidence file" in error for error in errors)
+
+
+def test_data_flow_question_uses_investigation_instead_of_api_report():
+    from cortex.chat.infrastructure.context_retriever import detect_intent
+
+    question = "How does data flow through the system?"
+    assert detect_intent(question) is QueryIntent.DATA_FLOW
+    answer = _service_no_nim()._build_cortex_answer("job", question, [], [], "repo")
+    assert answer.intent == "data_flow"
+    assert answer.confidence == 0.0
+    assert "no matching evidence" in answer.summary.lower()

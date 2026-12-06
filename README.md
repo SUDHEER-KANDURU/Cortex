@@ -31,16 +31,16 @@ A generated component diagram of the backend lives at [`docs/architecture/cortex
 
 ## Features
 
-Every feature below is backed by a real backend module. Nothing here is aspirational — planned-but-not-yet-active pieces (Neo4j, Redis/Celery, PostgreSQL) are called out explicitly in the Tech Stack section.
+A running Cortex instance uses FastAPI, Next.js, and SQLite. Repository explanations come from deterministic graph and source analysis, with optional NVIDIA NIM wording refinement.
 
 ### Core Analysis Pipeline
 The engine that turns a repository into structured knowledge.
 
 - **Repository Scanning** — Paste any public GitHub URL. Cortex fetches the file tree and contents through the GitHub API (a `GITHUB_TOKEN` raises the rate limit from 60 to 5000 requests/hour) and indexes every file. No local clone required.
 - **AST-Level Parsing** — Real abstract-syntax-tree analysis, not text grep. Python is parsed with the standard-library `ast` module; other languages use tree-sitter. Cortex extracts functions, classes, imports, and call relationships with accurate structure.
-- **Code Knowledge Graph** — The heart of Cortex. Files become a graph of **nodes** (repository, modules, files, classes, functions, endpoints) connected by **typed relationships** (`CONTAINS`, `IMPORTS`, `CALLS`, `INHERITS`, `IMPLEMENTS`, `TESTS`). This graph is what every downstream feature queries. Stored in SQLite today; the repository interface is Neo4j-ready for a future swap without touching business logic.
+- **Code Knowledge Graph** — The heart of Cortex. Files become a graph of **nodes** (repository, modules, files, classes, functions, endpoints) connected by **typed relationships** (`CONTAINS`, `IMPORTS`, `CALLS`, `INHERITS`, `IMPLEMENTS`, `TESTS`). This graph is what every downstream feature queries. Stored in SQLite today.
 - **Staged Pipeline** — Analysis runs as an ordered workflow: **fetch → parse → detect → build → generate**. Each stage reports live progress so the UI can show exactly where a job is.
-- **Async Job Processing** — The pipeline runs in-process via FastAPI background tasks (no external broker needed). You get real-time **status and stage-progress** polling, and jobs can be cancelled mid-run. A durable queue (Celery/Redis) is a planned option for horizontal scaling.
+- **Async Job Processing** — The pipeline runs in-process via FastAPI background tasks (no external broker needed). You get real-time **status and stage-progress** polling, and jobs can be cancelled mid-run.
 - **Incremental Analysis** — On a re-scan, Cortex re-analyzes only the files that changed, avoiding full recomputation of large repositories.
 
 ### Generated Artifacts (6 Types)
@@ -94,11 +94,12 @@ The production-minded plumbing around the product.
 
 - **User Authentication** — Full account lifecycle: signup, login, email verification, and password reset, with JWT-based auth.
 - **Startup Safety Checks** — The app refuses to boot with the insecure default `JWT_SECRET` unless `ALLOW_INSECURE_JWT_SECRET=true` (dev only), and warns clearly about missing `GITHUB_TOKEN`/`NIM_API_KEY`/`INTERNAL_SECRET`.
+- **Deployment scope** — Run one API process per database. In-process jobs interrupted by a restart are marked failed and can be retried. Deploy the frontend over HTTPS to use Secure session cookies. Existing browser sessions created before the cookie migration require a fresh login.
 - **Background Jobs** — Submit, track, and cancel analysis jobs with real-time status; jobs orphaned by a restart are automatically marked failed so nothing hangs forever.
 - **Rate Limiting** — Built-in request throttling middleware to prevent abuse.
 - **Health Probes** — Liveness and readiness endpoints for orchestration.
 - **Structured Logging & Correlation** — `structlog`-based structured logs with a correlation ID per request for traceable debugging.
-- **Clean Architecture** — Every module is split into `domain → application → infrastructure → presentation`, with the dependency rule enforced in CI by import-linter.
+- **Clean Architecture** — Every module is split into `domain → application → infrastructure → presentation`, with dependency rules defined in `backend/.importlinter`.
 - **Docker-First Deployment** — A single `docker compose up` brings up the entire stack.
 
 ---
@@ -113,7 +114,6 @@ The production-minded plumbing around the product.
 | Job processing | In-process FastAPI background tasks (default) |
 | Infrastructure | Docker · Docker Compose · GitHub Actions |
 | AI | NVIDIA NIM API (**optional** — used only to refine wording; Cortex produces its own deterministic, evidence-grounded analysis and answers with NIM off) |
-| Planned / optional | Neo4j (graph), PostgreSQL (relational), Celery + Redis (durable queue) — the code is structured for these but they are **not** required or used by default |
 
 ---
 
@@ -123,11 +123,11 @@ The production-minded plumbing around the product.
 git clone https://github.com/SUDHEER-KANDURU/cortex.git
 cd cortex
 cp docker/.env.example docker/.env
-docker compose -f docker/docker-compose.yml up
+docker compose --env-file docker/.env -f docker/docker-compose.yml up
 ```
 
-Frontend → http://localhost:3000  
-API docs → http://localhost:8000/api/docs
+Frontend → http://localhost:3000
+API health → http://localhost:3000/api/v1/health
 
 ---
 
@@ -136,7 +136,7 @@ API docs → http://localhost:8000/api/docs
 ```
 cortex/
 ├── frontend/        Next.js 14 app — UI, job submission, artifact viewer
-├── backend/         FastAPI API · Celery workers · Clean Architecture
+├── backend/         FastAPI API · In-process jobs · Clean Architecture
 ├── docker/          Docker Compose stack — all services
 ├── infrastructure/  Dockerfiles for api, worker, frontend
 ├── docs/            Architecture, API, and development documentation
@@ -151,11 +151,8 @@ cortex/
 | Service | URL | Description |
 |---|---|---|
 | frontend | http://localhost:3000 | Next.js frontend |
-| api | http://localhost:8000 | FastAPI backend |
-| api docs | http://localhost:8000/api/docs | Swagger UI |
-| postgres | localhost:5432 | PostgreSQL (optional; only if the compose profile enables it — default is SQLite) |
-| redis | localhost:6379 | Redis (reserved for a future durable queue; not used by the default pipeline) |
-| neo4j | http://localhost:7474 | Neo4j browser (reserved for a future graph backend; not used by default) |
+| api | http://api:8000 | FastAPI backend on the Compose network |
+| api docs | http://api:8000/api/docs | Swagger UI on the Compose network |
 | worker | — | Background job processor |
 
 ### Docker commands
@@ -166,6 +163,12 @@ docker compose -f docker/docker-compose.yml up -d --build  # background
 docker compose -f docker/docker-compose.yml down           # stop (keeps volumes)
 docker compose -f docker/docker-compose.yml down -v        # stop + delete volumes
 ```
+
+### Client IPs behind Compose
+
+The public Compose listener is the ingress on port 3000. It removes incoming client IP headers and supplies the socket peer address to Next.js. The Next.js proxy appends that address to the forwarded chain. Keep the Next.js and FastAPI containers unexposed when using this setup.
+
+In `docker/.env`, set `TRUSTED_PROXY_IPS` to a JSON array containing the frontend container's IP on `cortex_network`. Use that network's actual CIDR if the IP changes and every peer on the network is under your control. For example, `TRUSTED_PROXY_IPS=["172.28.0.0/24"]` is appropriate only if inspection shows that subnet. Find the network with `docker network ls`, then run `docker network inspect <project>_cortex_network` to see its subnet and attached container addresses. Apply the setting with `docker compose --env-file docker/.env -f docker/docker-compose.yml up -d`. The default `[]` uses the direct peer for rate limiting.
 
 ---
 
@@ -181,7 +184,7 @@ npm run test
 npm run test:coverage
 ```
 
-Set `NEXT_PUBLIC_API_URL` in `frontend/.env.local` to override the backend URL (default: `http://localhost:8000`).
+Set `CORTEX_API_ORIGIN` in `frontend/.env.local` to override the server-side backend URL (default: `http://localhost:8000`). Browsers use the same-origin `/api/v1` route.
 
 ---
 
@@ -192,7 +195,8 @@ cd backend
 python -m venv venv
 source venv/bin/activate    # Windows: venv\Scripts\activate
 pip install -r requirements-dev.txt
-uvicorn src.cortex.main:app --reload --port 8000
+# Set JWT_SECRET in backend/.env to a random value of at least 32 characters.
+uvicorn cortex.main:app --app-dir src --reload --port 8000 --no-proxy-headers
 ```
 
 ---
@@ -203,7 +207,7 @@ uvicorn src.cortex.main:app --reload --port 8000
 |---|---|
 | jobs | Job lifecycle — create, track status, cancel |
 | artifacts | Store and retrieve generated documentation artifacts |
-| graph | Build and query the engineering knowledge graph (SQLite-backed; Neo4j-ready interface) |
+| graph | Build and query the engineering knowledge graph (SQLite-backed) |
 | pipeline | Orchestrate repo analysis as an in-process staged pipeline (fetch → parse → vibe → graph → artifact) with live stage progress |
 | insights | Structural code analysis and metrics |
 | chat | Conversational interface grounded in the graph; NIM refines wording only (optional) |
@@ -217,8 +221,8 @@ uvicorn src.cortex.main:app --reload --port 8000
 | health | Liveness and readiness probe endpoint |
 | shared | Exceptions, structured logging, correlation middleware, rate limiting |
 
-Clean Architecture — four layers per module: `domain/` → `application/` → `infrastructure/` → `presentation/`  
-The `domain/` layer has zero outward dependencies. import-linter enforces this in CI.
+Clean Architecture — four layers per module: `domain/` → `application/` → `infrastructure/` → `presentation/`
+The `domain/` layer has zero outward dependencies. Run `lint-imports` from `backend/` with `PYTHONPATH=src` to check the architecture contracts.
 
 ---
 
@@ -258,10 +262,52 @@ The `domain/` layer has zero outward dependencies. import-linter enforces this i
 | `ALLOW_INSECURE_JWT_SECRET` | No | Set `true` for local dev to permit the default `JWT_SECRET`. Must be `false`/unset in production. |
 | `GITHUB_TOKEN` | Recommended | Raises GitHub API limit from 60 to 5000 req/hr |
 | `NIM_API_KEY` | Optional | Enables NVIDIA NIM wording refinement for chat/explanations. Cortex works fully without it. |
-| `INTERNAL_SECRET` | Optional | Secures internal job completion endpoints |
-| `DATABASE_URL` | No | Database URL. Defaults to `sqlite+aiosqlite:///./cortex.db`. A PostgreSQL URL also works (SQLAlchemy async). |
-| `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | No | Reserved for a future Neo4j graph backend. **Not used** by the current SQLite-backed graph. |
-| `REDIS_URL` | No | Reserved for a future Celery/Redis durable queue and shared rate limiting. **Not used** by the default in-process pipeline. |
+| `INTERNAL_SECRET` | Optional | Secures internal job completion callbacks. Empty disables them. |
+| `ALLOW_PRIVATE_REPOS` | No | Defaults to false. Keep it off on shared deployments and use a read-only GitHub token limited to public repositories. |
+| `DATABASE_URL` | No | Database URL. Defaults to `sqlite+aiosqlite:///./cortex.db`. Use the sqlite+aiosqlite driver. |
+| `SMTP_HOST` | For email | SMTP server for verification / password-reset / password-change emails. Empty means no email is sent (flows still work, codes are never logged). |
+| `SMTP_PORT` | No | SMTP port. 587 (STARTTLS, default) or 465 (implicit TLS). |
+| `SMTP_USER` / `SMTP_PASSWORD` | For email | SMTP credentials. Required for `starttls`/`ssl` modes; not needed for `none` (local Mailpit). |
+| `SMTP_SECURITY` | No | `starttls` (default), `ssl` (port 465) or `none` (plaintext, local Mailpit only). Empty falls back to the legacy `SMTP_USE_TLS` boolean. |
+| `SMTP_FROM_EMAIL` / `SMTP_FROM_NAME` | No | Envelope/From header. Defaults to `noreply@cortex.dev` / `Cortex`. With Gmail, the From address must equal `SMTP_USER`. |
+
+---
+
+## Email
+
+Verification-code, password-reset and password-change emails are sent over SMTP. A send failure never fails the HTTP request; the same generic response is returned so account existence is not revealed.
+
+### Local testing (Mailpit)
+
+Run the stack with the mail override; no SMTP credentials are needed:
+
+```bash
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.mail.yml up --build
+```
+
+Mailpit catches every outgoing email at `http://localhost:8025` and accepts plaintext SMTP (`SMTP_SECURITY=none`). To test the full local flow without a provider, register a user and read the code in the Mailpit UI.
+
+### Real delivery (a provider)
+
+1. Put the SMTP values in **`docker/.env`** for the Docker stack, or **`backend/.env`** for local (non-Docker) runs — the `api` service receives `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`, `SMTP_USE_TLS`, `SMTP_SECURITY` through compose pass-through.
+2. Gmail (personal testing only): `smtp.gmail.com`, port 587, `SMTP_SECURITY=starttls`, an app password from a 2-step-verification account, and `SMTP_FROM_EMAIL` equal to the Gmail address used as `SMTP_USER`.
+3. A transactional provider (Postmark, Mailgun, SendGrid, Brevo, Resend, ...): its SMTP host, port 587, `SMTP_SECURITY=starttls`, API-key style `SMTP_USER`/`SMTP_PASSWORD`.
+4. Verify one delivery:
+
+```bash
+# local run (from backend/):
+venv/Scripts/python.exe scripts/send_test_email.py you@example.com    # Windows
+. venv/bin/activate && python scripts/send_test_email.py you@example.com  # POSIX
+
+# inside the Docker stack:
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.mail.yml \
+    exec api python scripts/send_test_email.py you@example.com
+```
+
+The script prints `sent`, or the error type and the provider's short SMTP response. On startup the API logs one line: `smtp_configured (mode=…, host=…)` or `smtp_not_configured; emails will not be sent`.
+
+**Deliverability note:** for production use a transactional provider with a verified sending domain (SPF and DKIM set up, DKIM-signed mail). Gmail app passwords work for personal testing but are not a production delivery path.
+
 
 ---
 
@@ -270,7 +316,6 @@ The `domain/` layer has zero outward dependencies. import-linter enforces this i
 | Script | When to use |
 |---|---|
 | `setup-dev.sh` | First-time dev environment setup (install deps, copy env) |
-| `seed-db.sh` | Populate the database with sample jobs and artifacts |
 | `seed-graph.sh` | Populate the knowledge graph with a sample code graph |
 | `lint-all.sh` | Run all linters (frontend ESLint + Prettier, backend ruff) |
 
@@ -294,3 +339,15 @@ chmod +x scripts/*.sh
 ## Status
 
 Active development — v0.1 Foundation in progress.
+
+### Account and repository access
+
+Jobs created before ownership tracking that have no owner cannot be accessed
+through private APIs. A verification or reset code requires the account email.
+Request a fresh code if it was issued before the code-storage migration.
+Signing out or changing a password revokes sessions across the account.
+
+The production Compose file requires a strong JWT secret. To explicitly opt
+into insecure local development with the Compose override, set
+`ALLOW_INSECURE_JWT_SECRET=true` and use the documented development placeholder
+in your local environment.

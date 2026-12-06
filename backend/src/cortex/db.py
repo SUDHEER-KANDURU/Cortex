@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import AsyncGenerator
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -33,15 +34,29 @@ def get_engine(database_url: str) -> AsyncEngine:
     All other settings (echo, pool_size, etc.) can be tuned here
     without touching every individual repository.
     """
-    connect_args: dict = {}
-    if "sqlite" in database_url:
-        connect_args = {"check_same_thread": False}
-
-    return create_async_engine(
+    sqlite = database_url.startswith("sqlite+aiosqlite:")
+    engine = create_async_engine(
         database_url,
         echo=False,
-        connect_args=connect_args,
+        connect_args={"check_same_thread": False} if sqlite else {},
     )
+    if sqlite:
+        journal_mode = get_settings().sqlite_journal_mode
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def configure_sqlite(connection, _record):
+            cursor = connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA journal_mode")
+                current_mode = cursor.fetchone()[0].upper()
+                if current_mode != journal_mode and current_mode != "MEMORY":
+                    cursor.execute(f"PRAGMA journal_mode={journal_mode}")
+            finally:
+                cursor.close()
+
+    return engine
 
 
 @asynccontextmanager

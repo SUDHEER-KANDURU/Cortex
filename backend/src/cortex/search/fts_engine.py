@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from cortex.db import get_engine
 from cortex.config import get_settings
+from shared.github_url import repository_key
 
 logger = structlog.get_logger()
 
@@ -89,6 +90,16 @@ class FTSEngine:
                 )
             """))
 
+            await conn.execute(text("""
+                CREATE TRIGGER IF NOT EXISTS remove_deleted_job_search_data
+                AFTER DELETE ON jobs BEGIN
+                    DELETE FROM facts_fts WHERE job_id = OLD.id;
+                    DELETE FROM nodes_fts WHERE job_id = OLD.id;
+                    DELETE FROM repository_facts WHERE job_id = OLD.id;
+                    DELETE FROM repository_summaries WHERE last_job_id = OLD.id;
+                END
+            """))
+
         logger.info("fts5_tables_ensured")
 
     async def index_facts(self, repo_url: str, job_id: str) -> int:
@@ -100,8 +111,8 @@ class FTSEngine:
         async with self._engine.begin() as conn:
             # Clear old entries for this repo
             await conn.execute(text(
-                "DELETE FROM facts_fts WHERE repo_url = :repo_url"
-            ), {"repo_url": repo_url})
+                "DELETE FROM facts_fts WHERE job_id = :job_id"
+            ), {"job_id": job_id})
 
             # Insert current facts
             result = await conn.execute(text("""
@@ -111,8 +122,8 @@ class FTSEngine:
                        COALESCE(source_file, ''),
                        text
                 FROM repository_facts
-                WHERE repo_url = :repo_url
-            """), {"repo_url": repo_url})
+                WHERE job_id = :job_id
+            """), {"job_id": job_id})
 
             count = result.rowcount or 0
             logger.info("fts5_facts_indexed", repo_url=repo_url, count=count)
@@ -153,6 +164,7 @@ class FTSEngine:
         job_id: str | None = None,
         repo_url: str | None = None,
         limit: int = 10,
+        owner_id: str | None = None,
     ) -> list[SearchResult]:
         """Search across facts and nodes using FTS5 BM25 ranking.
 
@@ -170,6 +182,17 @@ class FTSEngine:
         fts_query = self._build_fts_query(query)
         results: list[SearchResult] = []
 
+        scope = " AND job_id IN (SELECT id FROM jobs WHERE 1=1"
+        filters: dict[str, str] = {}
+        for column, value in (("id", job_id), ("repo_url", repo_url), ("user_id", owner_id)):
+            if value is not None:
+                column_expression = "lower(repo_url)" if column == "repo_url" else column
+                scope += f" AND {column_expression} = :{column}"
+                filters[column] = repository_key(value) if column == "repo_url" else value
+        scope += ")"
+        if not filters:
+            scope = ""
+
         async with self._engine.begin() as conn:
             # Search facts
             fact_params: dict = {"query": fts_query, "limit": limit}
@@ -179,10 +202,8 @@ class FTSEngine:
                 FROM facts_fts
                 WHERE facts_fts MATCH :query
             """
-            if repo_url:
-                fact_sql += " AND repo_url = :repo_url"
-                fact_params["repo_url"] = repo_url
-            fact_sql += " ORDER BY rank LIMIT :limit"
+            fact_params.update(filters)
+            fact_sql += scope + " ORDER BY rank LIMIT :limit"
 
             try:
                 fact_results = await conn.execute(text(fact_sql), fact_params)
@@ -208,10 +229,8 @@ class FTSEngine:
                 FROM nodes_fts
                 WHERE nodes_fts MATCH :query
             """
-            if job_id:
-                node_sql += " AND job_id = :job_id"
-                node_params["job_id"] = job_id
-            node_sql += " ORDER BY rank LIMIT :limit"
+            node_params.update(filters)
+            node_sql += scope + " ORDER BY rank LIMIT :limit"
 
             try:
                 node_results = await conn.execute(text(node_sql), node_params)

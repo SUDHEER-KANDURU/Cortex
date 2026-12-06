@@ -6,11 +6,12 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy import select, update, func
 from cortex.db import get_engine
-from cortex.jobs.domain.entities import Job, JobStatus, ArtifactType
+from cortex.jobs.domain.entities import Job, JobStatus, ArtifactType, STATUS_PREDECESSORS
 from cortex.jobs.domain.interfaces import AbstractJobRepository
 from cortex.schema.models import JobModel
-from shared.exceptions import NotFoundError, InfrastructureError
+from shared.exceptions import NotFoundError, InfrastructureError, ValidationError
 import structlog
+from shared.github_url import parse_github_url, repository_key
 
 logger = structlog.get_logger()
 
@@ -107,16 +108,27 @@ class PostgresJobRepository(AbstractJobRepository):
     async def get_by_repo_url(
         self, repo_url: str, user_id: str | None = None
     ) -> list[Job]:
+        key = repository_key(repo_url)
+        stored_url = func.lower(JobModel.repo_url)
+        try:
+            parse_github_url(repo_url)
+        except ValueError:
+            matches = func.rtrim(stored_url, "/") == key
+        else:
+            www_key = key.replace("https://github.com/", "https://www.github.com/", 1)
+            matches = stored_url.in_(
+                [base + suffix for base in (key, www_key) for suffix in ("", "/", ".git", ".git/")]
+            )
         async with self._session_factory() as session:
             stmt = (
                 select(JobModel)
-                .where(JobModel.repo_url == repo_url)
+                .where(matches)
                 .order_by(JobModel.created_at.desc())
             )
             if user_id is not None:
                 stmt = stmt.where(JobModel.user_id == user_id)
             result = await session.execute(stmt)
-            return [_model_to_entity(m) for m in result.scalars().all()]
+            return [_model_to_entity(m) for m in result.scalars() if repository_key(m.repo_url) == key]
 
     async def get_by_artifact_type(self, artifact_type: ArtifactType) -> list[Job]:
         async with self._session_factory() as session:
@@ -132,6 +144,9 @@ class PostgresJobRepository(AbstractJobRepository):
         job_id: str,
         status: JobStatus,
         error_message: str | None = None,
+        *,
+        expected_statuses: tuple[JobStatus, ...],
+        expected_updated_at: datetime | None = None,
     ) -> Job:
         async with self._session_factory() as session:
             try:
@@ -142,20 +157,28 @@ class PostgresJobRepository(AbstractJobRepository):
                 if error_message is not None:
                     values["error_message"] = error_message
 
-                await session.execute(
-                    update(JobModel).where(JobModel.id == job_id).values(**values)
+                allowed_from = STATUS_PREDECESSORS[status].intersection(expected_statuses)
+                statement = update(JobModel).where(
+                    JobModel.id == job_id,
+                    JobModel.status.in_([item.value for item in allowed_from]),
                 )
-                await session.commit()
-
-                result = await session.execute(
-                    select(JobModel).where(JobModel.id == job_id)
-                )
+                if expected_updated_at is not None:
+                    statement = statement.where(JobModel.updated_at == expected_updated_at)
+                result = await session.execute(statement.values(**values).returning(JobModel))
                 model = result.scalar_one_or_none()
-                if not model:
-                    raise NotFoundError(f"Job not found: {job_id}")
-                return _model_to_entity(model)
+                if model is not None:
+                    job = _model_to_entity(model)
+                    await session.commit()
+                    return job
 
-            except NotFoundError:
+                current = await session.get(JobModel, job_id)
+                if current is None:
+                    raise NotFoundError(f"Job not found: {job_id}")
+                if current.status == status.value:
+                    return _model_to_entity(current)
+                raise ValidationError(f"Job changed before transition to {status.value}")
+
+            except (NotFoundError, ValidationError):
                 raise
             except Exception as e:
                 await session.rollback()
@@ -174,7 +197,7 @@ class PostgresJobRepository(AbstractJobRepository):
             try:
                 await session.execute(
                     update(JobModel)
-                    .where(JobModel.id == job_id)
+                    .where(JobModel.id == job_id, JobModel.status == JobStatus.RUNNING.value)
                     .values(
                         progress_stage=stage,
                         progress_percent=percent,

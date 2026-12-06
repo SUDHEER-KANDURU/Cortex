@@ -1,15 +1,10 @@
-"""Centralized identity resolution for rate limiting.
+"""Resolve authenticated users and client IPs for rate limiting."""
 
-Resolves the strongest available identity in this order:
-1. Authenticated user ID (from JWT)
-2. Client IP address (from request.client.host)
-
-Does NOT trust arbitrary X-Forwarded-For headers in the current
-single-process deployment. When a reverse proxy is introduced,
-this module should be updated to read from a configured trusted header.
-"""
+from ipaddress import IPv6Address, ip_address
 
 from fastapi import Request
+
+from cortex.config import get_settings
 
 
 def resolve_identity(request: Request) -> str:
@@ -35,15 +30,34 @@ def resolve_ip_identity(request: Request) -> str:
     return f"ip:{_get_client_ip(request)}"
 
 
+def _parse_ip(value: str):
+    if "%" in value:
+        raise ValueError("Scoped IP addresses are not valid proxy identities")
+    address = ip_address(value)
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
 def _get_client_ip(request: Request) -> str:
-    """Get client IP from the request.
+    """Trust a forwarded chain only when it arrived from a configured peer."""
+    if not request.client:
+        return "unknown"
+    peer = request.client.host
+    networks = get_settings().trusted_proxy_ips
+    try:
+        direct_ip = _parse_ip(peer)
+    except ValueError:
+        return peer
+    if not any(direct_ip in network for network in networks):
+        return str(direct_ip)
 
-    In the current single-process local deployment, we use request.client.host
-    directly. We do NOT trust X-Forwarded-For or similar headers because there
-    is no configured reverse proxy.
-
-    When a reverse proxy is added, update this to read the trusted header.
-    """
-    if request.client:
-        return request.client.host
-    return "unknown"
+    values = request.headers.getlist("x-forwarded-for")
+    try:
+        chain = [_parse_ip(entry.strip()) for value in values for entry in value.split(",")]
+    except ValueError:
+        return str(direct_ip)
+    for address in reversed(chain):
+        if not any(address in network for network in networks):
+            return str(address)
+    return str(direct_ip)

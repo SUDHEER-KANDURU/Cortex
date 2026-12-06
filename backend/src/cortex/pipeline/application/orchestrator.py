@@ -196,24 +196,3 @@ class PipelineOrchestrator:
         )
 
         return context
-
-
-def build_default_pipeline() -> "PipelineOrchestrator":
-    """Build the default pipeline with all five stages in order.
-    Import here to avoid circular imports."""
-
-    from cortex.pipeline.infrastructure.stages import (
-        GitHubFetchStage,
-        ASTParseStage,
-        VibeDetectStage,
-        GraphBuildStage,
-        ArtifactGenerateStage,
-    )
-
-    return PipelineOrchestrator(stages=[
-        GitHubFetchStage(),
-        ASTParseStage(),
-        VibeDetectStage(),
-        GraphBuildStage(),
-        ArtifactGenerateStage(),
-    ])

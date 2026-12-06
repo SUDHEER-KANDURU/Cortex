@@ -6,7 +6,7 @@ Provides three zoom levels for interactive architecture exploration:
   GET /api/v1/diagrams/{job_id}?level=class&class=ChatService
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends
 from cortex.graph.application.use_cases import GraphService
 from cortex.graph.infrastructure.sqlite_repository import SQLiteGraphRepository
 from cortex.jobs.application.use_cases import JobService
@@ -18,7 +18,9 @@ from cortex.pipeline.infrastructure.layered_diagram_generator import (
 )
 from shared.exceptions import NotFoundError
 
-router = APIRouter(prefix="/diagrams", tags=["diagrams"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/diagrams", tags=["diagrams"], dependencies=[Depends(require_job_owner)])
 
 _graph_repo = SQLiteGraphRepository(get_settings().database_url)
 

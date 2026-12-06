@@ -29,6 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from cortex.db import get_engine
+from shared.github_url import repository_key
 from cortex.config import get_settings
 import structlog
 
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
     from cortex.pipeline.infrastructure.ast_parser import ParsedFile
 
 logger = structlog.get_logger()
+
+# Bump when parser behavior changes for unchanged source files.
+_PARSER_CACHE_VERSION = 2
 
 
 def content_hash_of(content: str) -> str:
@@ -57,6 +61,7 @@ def serialize_parsed_file(parsed: "ParsedFile") -> str:
     """
     data = asdict(parsed)
     data["language"] = parsed.language.value
+    data["parser_cache_version"] = _PARSER_CACHE_VERSION
     return json.dumps(data, sort_keys=True)
 
 
@@ -71,6 +76,8 @@ def deserialize_parsed_file(blob: str) -> "ParsedFile":
     )
 
     data = json.loads(blob)
+    if data.get("parser_cache_version") != _PARSER_CACHE_VERSION:
+        raise _OutdatedParsedResult
 
     def _fn(d: dict) -> ParsedFunction:
         return ParsedFunction(**d)
@@ -94,6 +101,10 @@ def deserialize_parsed_file(blob: str) -> "ParsedFile":
         is_config_file=data.get("is_config_file", False),
         docstring=data.get("docstring"),
     )
+
+
+class _OutdatedParsedResult(ValueError):
+    """Cached metrics were produced by an older parser."""
 
 
 @dataclass
@@ -208,8 +219,8 @@ class IncrementalAnalyzer:
         async with self._engine.begin() as conn:
             # Clear old hashes for this repo
             await conn.execute(
-                text("DELETE FROM file_hashes WHERE repo_url = :repo_url"),
-                {"repo_url": repo_url},
+                text("DELETE FROM file_hashes WHERE lower(repo_url) = :repo_url"),
+                {"repo_url": repository_key(repo_url)},
             )
 
             # Insert new hashes
@@ -223,7 +234,7 @@ class IncrementalAnalyzer:
                         VALUES (:repo_url, :path, :hash, :lines, :job_id)
                     """),
                     {
-                        "repo_url": repo_url,
+                        "repo_url": repository_key(repo_url),
                         "path": path,
                         "hash": content_hash,
                         "lines": line_count,
@@ -247,8 +258,8 @@ class IncrementalAnalyzer:
         """
         async with self._engine.begin() as conn:
             result = await conn.execute(
-                text("SELECT file_path, content_hash, line_count FROM file_hashes WHERE repo_url = :repo_url"),
-                {"repo_url": repo_url},
+                text("SELECT file_path, content_hash, line_count FROM file_hashes WHERE lower(repo_url) = :repo_url"),
+                {"repo_url": repository_key(repo_url)},
             )
             rows = result.fetchall()
 
@@ -275,8 +286,8 @@ class IncrementalAnalyzer:
 
         async with self._engine.begin() as conn:
             await conn.execute(
-                text("DELETE FROM parsed_results WHERE repo_url = :repo_url"),
-                {"repo_url": repo_url},
+                text("DELETE FROM parsed_results WHERE lower(repo_url) = :repo_url"),
+                {"repo_url": repository_key(repo_url)},
             )
             count = 0
             for path, parsed in parsed_by_path.items():
@@ -290,7 +301,7 @@ class IncrementalAnalyzer:
                         VALUES (:repo_url, :path, :hash, :blob)
                     """),
                     {
-                        "repo_url": repo_url,
+                        "repo_url": repository_key(repo_url),
                         "path": path,
                         "hash": content_hash_of(content),
                         "blob": serialize_parsed_file(parsed),
@@ -319,9 +330,9 @@ class IncrementalAnalyzer:
             result = await conn.execute(
                 text(
                     "SELECT file_path, content_hash, parsed_json "
-                    "FROM parsed_results WHERE repo_url = :repo_url"
+                    "FROM parsed_results WHERE lower(repo_url) = :repo_url"
                 ),
-                {"repo_url": repo_url},
+                {"repo_url": repository_key(repo_url)},
             )
             rows = result.fetchall()
 
@@ -329,6 +340,8 @@ class IncrementalAnalyzer:
         for path, chash, blob in rows:
             try:
                 cache[(path, chash)] = deserialize_parsed_file(blob)
+            except _OutdatedParsedResult:
+                continue
             except Exception as err:  # pragma: no cover - defensive
                 logger.warning(
                     "parsed_result_deserialize_failed",

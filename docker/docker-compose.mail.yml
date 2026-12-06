@@ -1,0 +1,14 @@
+services:
+  api:
+    environment:
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      # Mailpit is plaintext, local-only. Credentials are never required.
+      SMTP_SECURITY: none
+  mailpit:
+    image: axllent/mailpit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"
+    networks:
+      - cortex_network

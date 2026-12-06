@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  output: "standalone",
 
   // Compress responses with gzip — large improvement on first-load HTML/JS
   compress: true,
@@ -64,15 +65,6 @@ const nextConfig = {
     return config;
   },
 
-  // Proxy all /api/v1/* calls to the FastAPI backend so no CORS issues
-  async rewrites() {
-    return [
-      {
-        source: '/api/v1/:path*',
-        destination: `${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000'}/api/v1/:path*`,
-      },
-    ];
-  },
 };
 
 export default nextConfig;

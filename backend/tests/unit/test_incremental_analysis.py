@@ -11,9 +11,15 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from cortex.config import Settings
+from cortex.db import get_engine
 
 from cortex.pipeline.infrastructure.ast_parser import ASTParser, Language, ParsedFile
 from cortex.pipeline.infrastructure.coverage import compute_coverage
@@ -47,6 +53,58 @@ def analyzer(tmp_path) -> IncrementalAnalyzer:
 
 def _parser_parse_many(files):
     return ASTParser().parse_many(files)
+
+
+@pytest.mark.parametrize("journal_mode", ["WAL", "DELETE"])
+@pytest.mark.parametrize("table", ["file_hashes", "parsed_results"])
+async def test_concurrent_cache_writes_keep_one_complete_snapshot(
+    tmp_path, monkeypatch, table, journal_mode,
+):
+    monkeypatch.setattr(
+        "cortex.db.get_settings",
+        lambda: Settings(_env_file=None, sqlite_journal_mode=journal_mode),
+    )
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'concurrent.sqlite').as_posix()}"
+    engine: AsyncEngine = get_engine(url)
+    analyzer = IncrementalAnalyzer(database_url=url)
+    repo = "https://github.com/example/incremental"
+    snapshots = [
+        {**{f"first_{i}.py": f"value = {i}\n" for i in range(12)}, "shared.py": "a = 1\n"},
+        {**{f"second_{i}.py": f"value = {i}\n" for i in range(16)}, "shared.py": "b = 2\n"},
+    ]
+    columns = "job_id, line_count" if table == "file_hashes" else "parsed_json"
+    parser = ASTParser()
+    expected = []
+    writes = []
+    for job_id, files in enumerate(snapshots):
+        prefix = [(repo, path, content_hash_of(source)) for path, source in sorted(files.items())]
+        if table == "file_hashes":
+            writes.append(analyzer.store_hashes(repo, str(job_id), files))
+            expected.append([
+                (*entry, str(job_id), files[entry[1]].count("\n") + 1) for entry in prefix
+            ])
+        else:
+            parsed = {path: parser.parse(source, path) for path, source in files.items()}
+            writes.append(analyzer.store_parsed_results(repo, parsed, files))
+            expected.append([(*entry, serialize_parsed_file(parsed[entry[1]])) for entry in prefix])
+
+    try:
+        await analyzer.ensure_table()
+        if table == "file_hashes":
+            await analyzer.store_hashes(repo, "old", {"old.py": "old = True"})
+        else:
+            old = {"old.py": "old = True"}
+            await analyzer.store_parsed_results(repo, {"old.py": parser.parse(old["old.py"], "old.py")}, old)
+        results = await asyncio.gather(*writes, return_exceptions=True)
+        assert results == [len(files) for files in snapshots]
+        async with engine.connect() as conn:
+            result = await conn.execute(text(
+                f"SELECT repo_url, file_path, content_hash, {columns} FROM {table} ORDER BY file_path"
+            ))
+            rows = [tuple(row) for row in result]
+        assert rows in expected
+    finally:
+        await engine.dispose()
 
 
 # ── Serialization round-trip ────────────────────────────────────────────────
@@ -248,6 +306,17 @@ def test_over_limit_gaps_are_deterministic() -> None:
 
 async def test_get_code_files_records_over_limit_files_as_skipped(monkeypatch) -> None:
     """get_code_files fetches up to the cap and remembers the rest as skipped."""
+    from functools import partial
+
+    import httpx
+
+    def unexpected_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTP request in offline test: {request.url}")
+
+    offline_client = partial(
+        httpx.AsyncClient, transport=httpx.MockTransport(unexpected_http), trust_env=False
+    )
+    monkeypatch.setattr("cortex.pipeline.infrastructure.github_client.httpx.AsyncClient", offline_client)
     client = GitHubClient()
     try:
         # Build a synthetic tree of code files larger than a small cap.

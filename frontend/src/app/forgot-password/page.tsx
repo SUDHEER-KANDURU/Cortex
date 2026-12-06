@@ -134,7 +134,7 @@ export default function ForgotPasswordPage() {
     const code = otp.join('');
     setIsSubmitting(true);
     try {
-      await authApi.resetPassword(code, password);
+      await authApi.resetPassword(email.trim(), code, password);
       setStep('success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to reset password.';
@@ -147,7 +147,7 @@ export default function ForgotPasswordPage() {
     } finally {
       setIsSubmitting(false);
     }
-  }, [otp, password, confirmPassword]);
+  }, [email, otp, password, confirmPassword]);
 
   // Resend code
   const handleResend = useCallback(async () => {

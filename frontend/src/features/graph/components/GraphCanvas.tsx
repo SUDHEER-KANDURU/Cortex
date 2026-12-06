@@ -5,7 +5,7 @@
 
 'use client';
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -14,10 +14,12 @@ import ReactFlow, {
   type Edge,
   type NodeMouseHandler,
   BackgroundVariant,
+  Position,
   useNodesState,
   useEdgesState,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
+import dagre from 'dagre';
 import { X } from 'lucide-react';
 import type { GraphNode, GraphEdge } from '@/types';
 import { NODE_TYPE_COLORS } from '@/features/graph/graph.types';
@@ -59,7 +61,9 @@ function toFlowNode(node: GraphNode, index: number): Node<GraphNode> {
   const delayMs = Math.min(index * 18, 600);
   return {
     id: node.id,
-    position: { x: (index % 5) * 220, y: Math.floor(index / 5) * 120 },
+    position: { x: 0, y: 0 },
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
     data: node,
     style: {
       background: `${color}2E`,
@@ -69,7 +73,7 @@ function toFlowNode(node: GraphNode, index: number): Node<GraphNode> {
       color: T.nodeText,
       fontSize: '12px',
       fontFamily: 'ui-monospace, monospace',
-      minWidth: '120px',
+      width: 180,
       opacity: 0,
       animation: 'cortex-node-in 0.35s ease forwards',
       animationDelay: `${delayMs}ms`,
@@ -181,15 +185,39 @@ function NodeDetailPanel({ node, onClose }: {
 }
 
 // ── Main canvas ───────────────────────────────────────────────────────────────
+export function layoutGraph(rawNodes: GraphNode[], rawEdges: GraphEdge[]) {
+  const graph = new dagre.graphlib.Graph()
+    .setGraph({ rankdir: 'LR', nodesep: 28, ranksep: 64 })
+    .setDefaultEdgeLabel(() => ({}));
+  const nodes = [...rawNodes].sort((a, b) => a.id.localeCompare(b.id)).map(toFlowNode);
+  for (const node of nodes) graph.setNode(node.id, { width: 180, height: 52 });
+  const edges = [...rawEdges]
+    .filter(edge => graph.hasNode(edge.source_id) && graph.hasNode(edge.target_id))
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map(toFlowEdge);
+  for (const edge of edges) graph.setEdge(edge.source, edge.target);
+  dagre.layout(graph);
+  return {
+    nodes: nodes.map(node => {
+      const { x, y } = graph.node(node.id);
+      return { ...node, position: { x: x - 90, y: y - 26 } };
+    }),
+    edges,
+  };
+}
+
 export default function GraphCanvas({ nodes: rawNodes, edges: rawEdges }: GraphCanvasProps) {
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
   const isCompact = useIsCompact();
 
-  const initialNodes = useMemo(() => rawNodes.map((n, i) => toFlowNode(n, i)), [rawNodes]);
-  const initialEdges = useMemo(() => rawEdges.map(e => toFlowEdge(e)), [rawEdges]);
-
-  const [nodes, , onNodesChange] = useNodesState(initialNodes);
-  const [edges, , onEdgesChange] = useEdgesState(initialEdges);
+  const layout = useMemo(() => layoutGraph(rawNodes, rawEdges), [rawNodes, rawEdges]);
+  const [nodes, setNodes, onNodesChange] = useNodesState(layout.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(layout.edges);
+  useEffect(() => {
+    setNodes(layout.nodes);
+    setEdges(layout.edges);
+    setSelectedNode(null);
+  }, [layout, setNodes, setEdges]);
 
   const onNodeClick: NodeMouseHandler = useCallback((_event, node) => {
     setSelectedNode((node as Node<GraphNode>).data);

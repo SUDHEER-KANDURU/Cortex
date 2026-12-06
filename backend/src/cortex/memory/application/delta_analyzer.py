@@ -67,6 +67,7 @@ class DeltaAnalyzer:
         self,
         current_report: InsightsReport,
         previous_summary: RepositorySummary | None,
+        previous_dimensions: dict[str, int | float] | None = None,
     ) -> DeltaReport:
         """Compute what changed between this analysis and the last one.
 
@@ -79,7 +80,7 @@ class DeltaAnalyzer:
             current_job_id=current_report.job_id,
         )
 
-        if previous_summary is None or previous_summary.analysis_count <= 1:
+        if previous_summary is None or previous_summary.last_job_id == current_report.job_id:
             delta.is_first_analysis = True
             delta.structural_changes.append(
                 f"First analysis: {current_report.stats.get('files', 0)} files, "
@@ -103,9 +104,11 @@ class DeltaAnalyzer:
         # Structural changes
         self._compute_structural_changes(current_report, previous_summary, delta)
 
-        # Per-dimension changes (compare against stored dimension scores if available)
-        # Since we store overall_score in summary, we can track progression
-        self._compute_dimension_deltas(current_report, prev_score, delta)
+        for dimension in current_report.dimensions:
+            if previous_dimensions is not None and dimension.name in previous_dimensions:
+                delta.dimension_changes.append(self._compute_change(
+                    dimension.name, previous_dimensions[dimension.name], dimension.score,
+                ))
 
         # Summarize improvements and degradations
         self._summarize_changes(delta)
@@ -165,27 +168,6 @@ class DeltaAnalyzer:
             delta.structural_changes.append(
                 f"{abs(diff)} functions {direction} (was {prev_functions}, now {curr_functions})"
             )
-
-    def _compute_dimension_deltas(
-        self,
-        current: InsightsReport,
-        prev_overall: int,
-        delta: DeltaReport,
-    ) -> None:
-        """Track per-dimension changes relative to overall trend."""
-        for dim in current.dimensions:
-            # We don't have per-dimension history in the summary,
-            # but we can still report each dimension's absolute score
-            # and flag any that are significantly below or above average
-            delta.dimension_changes.append(ScoreChange(
-                metric=dim.name,
-                previous=prev_overall,  # Best approximation without per-dim history
-                current=dim.score,
-                delta=dim.score - prev_overall,
-                direction="improved" if dim.score > prev_overall + 5 else (
-                    "degraded" if dim.score < prev_overall - 5 else "stable"
-                ),
-            ))
 
     def _summarize_changes(self, delta: DeltaReport) -> None:
         """Generate human-readable improvement/degradation summaries."""

@@ -8,6 +8,9 @@ from cortex.artifacts.presentation.models import (
     ArtifactResponse,
     ArtifactListResponse,
 )
+from cortex.auth.domain.entities import User
+from cortex.auth.presentation.dependencies import get_current_user
+from cortex.jobs.presentation.ownership import require_job_owner
 from shared.exceptions import NotFoundError, ValidationError
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
@@ -32,7 +35,9 @@ def get_shared_artifact_repository() -> ArtifactService:
 async def create_artifact(
     request: ArtifactCreateRequest,
     service: ArtifactService = Depends(get_artifact_service),
+    user: User = Depends(get_current_user),
 ) -> ArtifactResponse:
+    await require_job_owner(request.job_id, user)
     try:
         artifact = await service.create(
             job_id=request.job_id,
@@ -54,7 +59,9 @@ async def create_artifact(
 async def list_artifacts_for_job(
     job_id: str,
     service: ArtifactService = Depends(get_artifact_service),
+    user: User = Depends(get_current_user),
 ) -> ArtifactListResponse:
+    await require_job_owner(job_id, user)
     artifacts = await service.list_for_job(job_id)
     return ArtifactListResponse.from_artifacts(artifacts)
 
@@ -67,9 +74,11 @@ async def list_artifacts_for_job(
 async def get_artifact(
     artifact_id: str,
     service: ArtifactService = Depends(get_artifact_service),
+    user: User = Depends(get_current_user),
 ) -> ArtifactResponse:
     try:
         artifact = await service.get(artifact_id)
+        await require_job_owner(artifact.job_id, user)
         return ArtifactResponse.from_artifact(artifact)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Artifact not found")
@@ -84,7 +93,9 @@ async def get_artifact(
 async def delete_artifacts_for_job(
     job_id: str,
     service: ArtifactService = Depends(get_artifact_service),
+    user: User = Depends(get_current_user),
 ) -> dict:
+    await require_job_owner(job_id, user)
     count = await service.delete_all_for_job(job_id)
     return {"deleted": count, "job_id": job_id}
 
@@ -97,8 +108,11 @@ async def delete_artifacts_for_job(
 async def delete_artifact(
     artifact_id: str,
     service: ArtifactService = Depends(get_artifact_service),
+    user: User = Depends(get_current_user),
 ) -> None:
     try:
+        artifact = await service.get(artifact_id)
+        await require_job_owner(artifact.job_id, user)
         await service.delete(artifact_id)
     except NotFoundError:
         raise HTTPException(status_code=404, detail="Artifact not found")

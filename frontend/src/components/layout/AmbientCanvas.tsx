@@ -1,17 +1,5 @@
 'use client';
 
-// =============================================================================
-// AmbientCanvas — Apple Music Replay-style ambient background
-//
-// Technique (researched from Kawarp library + iOS SwiftUI reversals):
-//   Apple's actual method uses MULTIPLE independently-drifting colour sources
-//   composited via domain-warped fbm fields — NOT a single Gaussian blob.
-//   The Inigo Quilez double domain-warp (q = fbm(p), r = fbm(p+4q), f = fbm(p+4r))
-//   creates the organic "ink in water" look. Three independent warped fields
-//   each carry a different warm colour; they overlap, breathe, and shift
-//   independently, creating the rich multi-colour evolution the reference shows.
-// =============================================================================
-
 import { useRef, useMemo } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
@@ -23,7 +11,7 @@ export interface AmbientParams {
   warp: number;
 }
 
-const VERT = /* glsl */ `
+const VERT = `
   varying vec2 vUv;
   void main(){
     vUv = uv;
@@ -31,115 +19,102 @@ const VERT = /* glsl */ `
   }
 `;
 
-const FRAG = /* glsl */ `
+// Apple Music "Now Playing" style - cinematic fog effect.
+// Color palette matched EXACTLY to the Apple "After Hours" reference screenshot:
+//   - Dark charcoal-grey base (whole screen)
+//   - Muted teal-green (upper-right region)
+//   - Forest green / slate-green (right and center)
+//   - Dark olive-grey (left side)
+//   - Warm dark teal (transitions)
+// Full-screen coverage - NO transparent areas, NO dark black corners.
+// Colors shift and morph slowly across the whole viewport like thick fog.
+const FRAG = `
   precision highp float;
   varying vec2 vUv;
   uniform float uTime;
   uniform float uOpacity;
   uniform float uSat;
-  uniform float uWarp;
+  uniform float uAspect;
 
-  // ── Simplex noise (Ashima Arts / Stefan Gustavson) ───────────────────
-  vec3 mod289(vec3 x){return x-floor(x*(1./289.))*289.;}
-  vec2 mod289(vec2 x){return x-floor(x*(1./289.))*289.;}
-  vec3 permute(vec3 x){return mod289(((x*34.)+1.)*x);}
-  float snoise(vec2 v){
-    const vec4 C=vec4(.211324865405187,.366025403784439,-.577350269189626,.024390243902439);
-    vec2 i=floor(v+dot(v,C.yy)),x0=v-i+dot(i,C.xx);
-    vec2 i1=(x0.x>x0.y)?vec2(1.,0.):vec2(0.,1.);
-    vec4 x12=x0.xyxy+C.xxzz; x12.xy-=i1;
-    i=mod289(i);
-    vec3 p=permute(permute(i.y+vec3(0.,i1.y,1.))+i.x+vec3(0.,i1.x,1.));
-    vec3 m=max(.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.);
-    m=m*m;m=m*m;
-    vec3 x=2.*fract(p*C.www)-1.,h=abs(x)-.5,ox=floor(x+.5),a0=x-ox;
-    m*=1.79284291400159-.85373472095314*(a0*a0+h*h);
-    vec3 g;g.x=a0.x*x0.x+h.x*x0.y;g.yz=a0.yz*x12.xz+h.yz*x12.yw;
-    return 130.*dot(m,g);
+  float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+  float noise(vec2 p){
+    vec2 i=floor(p),f=fract(p),u=f*f*(3.0-2.0*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),
+               mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);
   }
-
-  // ── fBm: 5 octaves of noise ─────────────────────────────────────────
   float fbm(vec2 p){
-    float v=0.,a=.5;
-    for(int i=0;i<5;i++){v+=a*snoise(p);p*=2.07;a*=.5;}
+    float v=0.0,a=0.5;
+    for(int i=0;i<4;i++){v+=a*noise(p);p=p*2.1+vec2(1.7,9.2);a*=0.5;}
     return v;
   }
-
-  // ── Inigo Quilez double domain-warp ────────────────────────────────
-  // Creates the "ink in water / smoke" look. Ref: iquilezles.org/warp
-  float warpField(vec2 p, float tOff) {
-    float t = uTime * 0.10 + tOff;
-    vec2 q = vec2(
-      fbm(p + vec2(0.0, t)),
-      fbm(p + vec2(5.2, 1.3 + t * 0.9))
-    );
-    vec2 r = vec2(
-      fbm(p + 4.0*q + vec2(1.7, 9.2) + t * 1.1),
-      fbm(p + 4.0*q + vec2(8.3, 2.8) + t * 0.85)
-    );
-    return fbm(p + 4.0*r);
+  float G(vec2 uv,vec2 c,float r){
+    vec2 d=(uv-c)*vec2(uAspect,1.0);
+    return exp(-dot(d,d)/(r*r));
   }
 
   void main(){
-    vec2 uv = vUv;  // uv.y=0 bottom, 1 top (verified empirically)
+    vec2 uv = vUv;
+    float t  = uTime;
 
-    // Scale: determines how "zoomed in" the noise looks.
-    // Lower = larger, smoother blobs. ~1.4-1.8 matches Apple's scale.
-    vec2 p = uv * 1.6;
+    // Smooth fog warp
+    vec2 warpUV = uv + 0.12*vec2(
+      fbm(uv*1.0 + vec2(0.0, t*0.035)),
+      fbm(uv*1.0 + vec2(5.2, t*0.030))
+    );
 
-    // ── Three independently-evolving fields ───────────────────────────
-    // Each uses a different time offset → different evolution rhythm
-    // Each uses a different spatial offset → different regions of the frame
-    float f1 = warpField(p,                          0.0);   // primary
-    float f2 = warpField(p * 0.85 + vec2(3.1, 1.4), 7.3);   // secondary
-    float f3 = warpField(p * 0.70 + vec2(6.7, 3.8), 14.6);  // tertiary
+    // --- COLOR PALETTE from Apple "After Hours" reference ---
+    // Measured approximate sRGB values from the reference screenshot:
+    vec3 BASE      = vec3(0.160, 0.175, 0.165); // dark charcoal-grey (whole screen floor)
+    vec3 TEAL      = vec3(0.175, 0.310, 0.250); // muted teal-green (upper-right)
+    vec3 FOREST    = vec3(0.155, 0.255, 0.205); // forest green (right center)
+    vec3 SLATE     = vec3(0.145, 0.180, 0.168); // dark slate (left, cooler)
+    vec3 OLIVE     = vec3(0.160, 0.210, 0.175); // olive-grey (transitions)
+    vec3 DEEP_TEAL = vec3(0.120, 0.200, 0.165); // deepest teal (shadows)
 
-    // Map from [-1..1] to [0..1]
-    float v1 = f1 * 0.5 + 0.5;
-    float v2 = f2 * 0.5 + 0.5;
-    float v3 = f3 * 0.5 + 0.5;
+    // --- 6 independently-moving color regions ---
+    // Each covers a large area; together they tile the ENTIRE screen.
 
-    // ── Bias: dark at the top, brighter toward the bottom ────────────
-    // Apple reference: top half is near-black; warmth rises from the bottom.
-    // uv.y=1 is TOP, so (1-uv.y) = 1 at bottom, 0 at top.
-    float rise = pow(1.0 - uv.y, 1.6);   // 1 at bottom, 0 at top
-    v1 = v1 * (0.35 + 0.65 * rise);
-    v2 = v2 * (0.20 + 0.80 * rise);
-    v3 = v3 * (0.25 + 0.75 * rise);
+    // Region 1: Teal - sweeps upper-right to center
+    float t1=t*0.13; vec2 p1=vec2(0.75+0.45*sin(t1),      0.72+0.38*sin(t1*1.3+1.0));
+    float b1=G(warpUV,p1,0.72);
 
-    // ── Warm palette (4 colours + slow drift) ────────────────────────
-    // Apple Replay uses warm ambers, embers, and deep rusts — NO cool hues.
-    // Drift is on a very long period so colour changes are felt, not noticed.
-    float drift1 = sin(uTime * 0.018) * 0.5 + 0.5;  // ~349s period
-    float drift2 = sin(uTime * 0.023 + 2.1) * 0.5 + 0.5; // ~273s period
+    // Region 2: Forest green - right side, full vertical travel
+    float t2=t*0.10; vec2 p2=vec2(0.85+0.38*sin(t2+0.8),  0.45+0.55*sin(t2*1.4+2.1));
+    float b2=G(warpUV,p2,0.65);
 
-    // Colour sources — measured from Apple Replay reference frames
-    vec3 cDeepRust  = vec3(0.38, 0.14, 0.04);  // dark ember, fills shadows
-    vec3 cEmber     = mix(vec3(0.72, 0.30, 0.08), vec3(0.60, 0.22, 0.06), drift2);
-    vec3 cAmber     = mix(vec3(0.85, 0.52, 0.18), vec3(0.78, 0.44, 0.14), drift1);
-    vec3 cGold      = mix(vec3(0.92, 0.68, 0.28), vec3(0.86, 0.60, 0.22), drift1);
+    // Region 3: Olive - left side sweep
+    float t3=t*0.16; vec2 p3=vec2(0.18+0.42*sin(t3+1.5),  0.55+0.50*sin(t3*1.2+0.3));
+    float b3=G(warpUV,p3,0.62);
 
-    // ── Compose: blend layers using their field values ────────────────
-    // Each field drives a different colour band.
-    // Layered with smoothstep to avoid harsh transitions.
-    vec3 col = vec3(0.0);
-    col = mix(col,   cDeepRust, smoothstep(0.0,  0.45, v3));
-    col = mix(col,   cEmber,    smoothstep(0.18, 0.60, v2));
-    col = mix(col,   cAmber,    smoothstep(0.28, 0.72, v1));
-    col = mix(col,   cGold,     smoothstep(0.55, 0.90, max(v1, v2 * 0.8)));
+    // Region 4: Deep teal - large, slow, covers center
+    float t4=t*0.07; vec2 p4=vec2(0.50+0.48*sin(t4+2.8),  0.50+0.44*sin(t4*1.5+1.6));
+    float b4=G(warpUV,p4,1.05); // huge - ensures full coverage
 
-    // ── Saturation control for calmer tiers ───────────────────────────
-    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    // Region 5: Slate - upper-left
+    float t5=t*0.14; vec2 p5=vec2(0.20+0.50*sin(t5+3.4),  0.78+0.36*sin(t5*1.2+0.7));
+    float b5=G(warpUV,p5,0.60);
+
+    // Region 6: Forest - lower center diagonal
+    float t6=t*0.18; vec2 p6=vec2(0.55+0.50*sin(t6+4.1),  0.28+0.48*sin(t6*1.3+2.4));
+    float b6=G(warpUV,p6,0.58);
+
+    // Compose: start from BASE, blend color regions using smooth mix
+    vec3 col = BASE;
+    col = mix(col, DEEP_TEAL, clamp(b4*1.0, 0.0, 1.0));
+    col = mix(col, SLATE,     clamp(b5*1.1, 0.0, 1.0));
+    col = mix(col, OLIVE,     clamp(b3*1.0, 0.0, 1.0));
+    col = mix(col, FOREST,    clamp(b2*1.1, 0.0, 1.0));
+    col = mix(col, FOREST,    clamp(b6*0.9, 0.0, 1.0));
+    col = mix(col, TEAL,      clamp(b1*1.2, 0.0, 1.0)); // teal strongest, on top
+
+    col = clamp(col, 0.0, 1.0);
+
+    // Saturation control
+    float luma = dot(col, vec3(0.299,0.587,0.114));
     col = mix(vec3(luma), col, uSat);
 
-    // ── Alpha: transparent where all fields are low ───────────────────
-    // max energy across all three fields, with a gentle ramp.
-    // This keeps the near-black CSS base visible wherever the atmosphere
-    // hasn't "pooled" — the key to genuine dark negative space.
-    float energy = max(v1, max(v2, v3));
-    float a = smoothstep(0.08, 0.50, energy * uWarp) * uOpacity;
-
-    gl_FragColor = vec4(col, a);
+    // Full coverage - no transparency
+    gl_FragColor = vec4(col, uOpacity);
   }
 `;
 
@@ -149,24 +124,25 @@ function FlowPlane({ params }: { params: AmbientParams }) {
 
   const uniforms = useMemo(() => ({
     uTime:    { value: 0 },
-    uOpacity: { value: params.opacity },
-    uSat:     { value: params.sat },
-    uWarp:    { value: params.warp },
+    uOpacity: { value: cur.current.opacity },
+    uSat:     { value: cur.current.sat },
+    uAspect:  { value: 16 / 9 },
   }), []);
 
-  useFrame((_state, dt) => {
+  useFrame((state, dt) => {
     const m = matRef.current;
     if (!m) return;
     const k = 1 - Math.pow(0.0001, dt);
     cur.current.opacity += (params.opacity - cur.current.opacity) * k;
     cur.current.sat     += (params.sat     - cur.current.sat)     * k;
-    cur.current.warp    += (params.warp    - cur.current.warp)    * k;
     cur.current.speed   += (params.speed   - cur.current.speed)   * k;
 
     m.uniforms.uTime.value    += dt * cur.current.speed;
     m.uniforms.uOpacity.value  = cur.current.opacity;
     m.uniforms.uSat.value      = cur.current.sat;
-    m.uniforms.uWarp.value     = cur.current.warp;
+
+    const { width, height } = state.size;
+    m.uniforms.uAspect.value = width / Math.max(height, 1);
   });
 
   return (
@@ -189,12 +165,12 @@ export default function AmbientCanvas({ params }: { params: AmbientParams }) {
   return (
     <Canvas
       className="cx-ambient-canvas"
-      style={{ position: 'fixed', inset: 0, zIndex: 0, pointerEvents: 'none' }}
-      gl={{ antialias: false, alpha: true, powerPreference: 'low-power' }}
+      style={{ position:'fixed', inset:0, zIndex:0, pointerEvents:'none' }}
+      gl={{ antialias:false, alpha:true, powerPreference:'low-power' }}
       dpr={[1, 1.5]}
       frameloop={params.speed > 0 ? 'always' : 'demand'}
       orthographic
-      camera={{ position: [0, 0, 1] }}
+      camera={{ position:[0,0,1] }}
       onCreated={({ gl }) => {
         gl.domElement.addEventListener('webglcontextlost', e => e.preventDefault(), false);
       }}

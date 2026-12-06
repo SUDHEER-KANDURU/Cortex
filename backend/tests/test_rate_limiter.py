@@ -16,7 +16,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from shared.rate_limiter import TokenBucket, ConcurrencyLimiter, RateLimiter, RateLimitResult
+from shared.rate_limiter import TokenBucket, ConcurrencyLimiter, RateLimiter
 
 
 async def _ensure_schema_on_repo_engines() -> None:
@@ -503,6 +503,15 @@ class TestHTTP429Integration:
                 # singleton, so the tables exist regardless of which engine a
                 # request handler resolves. Order-independent; nothing weakened.
                 await _ensure_schema_on_repo_engines()
+                from sqlalchemy.dialects.sqlite import insert
+                from cortex.jobs.infrastructure.dependencies import job_repository
+                from cortex.schema.models import UserModel
+
+                async with job_repository._engine.begin() as connection:
+                    await connection.execute(insert(UserModel).values(
+                        id=_test_user.id, name=_test_user.name, email=_test_user.email,
+                        hashed_password=_test_user.hashed_password,
+                    ).on_conflict_do_nothing())
 
                 yield client
 
@@ -540,6 +549,15 @@ class TestHTTP429Integration:
         assert body["error"] == "rate_limit_exceeded"
         assert "retry_after" in body
         assert "Retry-After" in resp.headers
+
+    @pytest.mark.asyncio
+    async def test_login_limits_are_independent_for_accounts_on_the_same_ip(self, client):
+        payload = {"email": "first@example.com", "password": "wrongpassword"}
+        for _ in range(2):
+            assert (await client.post("/api/v1/auth/login", json=payload)).status_code == 401
+        assert (await client.post("/api/v1/auth/login", json=payload)).status_code == 429
+        payload["email"] = "second@example.com"
+        assert (await client.post("/api/v1/auth/login", json=payload)).status_code == 401
 
     @pytest.mark.asyncio
     async def test_password_reset_rate_limit(self, client):

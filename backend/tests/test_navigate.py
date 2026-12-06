@@ -9,7 +9,6 @@ Tests the complete flow:
 - Test explain endpoint (mocked NIM)
 """
 
-import asyncio
 import sys
 import os
 
@@ -20,11 +19,7 @@ import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 from cortex.navigate.service import NavigateService
 from cortex.navigate.models import (
-    NavigateResponse,
-    NavigationMode,
     RelationshipStatus,
-    ConnectedNode,
-    NavigateInsights,
 )
 from cortex.graph.domain.entities import (
     GraphNode,

@@ -60,11 +60,11 @@ class GraphService(AbstractGraphService):
         source = await self._repo.get_node_by_id(source_id)
         target = await self._repo.get_node_by_id(target_id)
 
-        if not source:
+        if not source or source.job_id != job_id:
             raise NotFoundError(
                 f"Source node not found: {source_id}"
             )
-        if not target:
+        if not target or target.job_id != job_id:
             raise NotFoundError(
                 f"Target node not found: {target_id}"
             )

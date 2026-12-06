@@ -14,7 +14,9 @@ from cortex.graph.presentation.models import (
 )
 from shared.exceptions import NotFoundError, ValidationError
 
-router = APIRouter(prefix="/graph", tags=["graph"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/graph", tags=["graph"], dependencies=[Depends(require_job_owner)])
 
 _repository = SQLiteGraphRepository(get_settings().database_url)
 

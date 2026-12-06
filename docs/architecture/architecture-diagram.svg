@@ -394,7 +394,7 @@
 <text x="2365" y="664" text-anchor="middle" fill="#86efac" font-size="13" font-weight="700">docker/ + infrastructure/</text>
 <text x="2365" y="680" text-anchor="middle" fill="#4ade80" font-size="10">docker-compose.yml · override</text>
 <text x="2365" y="694" text-anchor="middle" fill="#4ade80" font-size="10">.env.example · scripts/</text>
-<text x="2365" y="708" text-anchor="middle" fill="#4ade80" font-size="10">seed-db · seed-graph · setup-dev · lint-all</text>
+<text x="2365" y="708" text-anchor="middle" fill="#4ade80" font-size="10">setup-dev · lint-all</text>
 
 <!-- ========================================================= -->
 <!-- ROW 4 · DATA STORES  y=878 → y=1108  (h=230) -->

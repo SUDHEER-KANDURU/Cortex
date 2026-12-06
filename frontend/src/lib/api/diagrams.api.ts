@@ -52,6 +52,8 @@ export interface DiagramData {
   cycles: string[][];
   breadcrumb: BreadcrumbItem[];
   drilldownTargets: DrilldownTarget[];
+  omittedNodes?: number;
+  omittedEdges?: number;
 }
 
 /**

@@ -1,7 +1,10 @@
 """Repository Memory API router — persistent, cross-job knowledge about
 repositories: summaries, durable facts, and keyword search."""
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from cortex.auth.domain.entities import User
+from cortex.auth.presentation.dependencies import get_current_user
+from cortex.jobs.presentation.ownership import require_job_owner
 from pydantic import BaseModel
 
 from cortex.insights.application.engine import InsightsEngine
@@ -63,10 +66,7 @@ class RememberResponse(BaseModel):
         "starting over each time."
     ),
 )
-async def remember_job(job_id: str) -> RememberResponse:
-    job = await _job_repo.get_by_id(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def remember_job(job_id: str, job=Depends(require_job_owner)) -> RememberResponse:
 
     if job.status.value != "completed":
         raise HTTPException(
@@ -95,10 +95,10 @@ async def remember_job(job_id: str) -> RememberResponse:
         logger.error("memory_insights_computation_failed", job_id=job_id, error=str(e))
         raise HTTPException(status_code=500, detail=f"Insights computation failed: {e}")
 
-    existing = await memory_repository.get_summary_by_repo_url(job.repo_url)
+    existing = await memory_repository.get_summary_by_repo_url(job.repo_url, owner_id=job.user_id)
     summary, facts = _summarizer.summarize(report, existing)
 
-    await memory_repository.save_summary(summary)
+    summary = await memory_repository.save_summary(summary, owner_id=job.user_id)
     await memory_repository.add_facts(facts)
 
     logger.info(
@@ -120,8 +120,8 @@ async def remember_job(job_id: str) -> RememberResponse:
     response_model=list[RepositorySummaryResponse],
     summary="List all repositories with stored memory",
 )
-async def list_repositories(limit: int = Query(50, ge=1, le=200)) -> list[RepositorySummaryResponse]:
-    summaries = await memory_repository.list_summaries(limit=limit)
+async def list_repositories(limit: int = Query(50, ge=1, le=200), user: User = Depends(get_current_user)) -> list[RepositorySummaryResponse]:
+    summaries = await memory_repository.list_summaries(limit=limit, owner_id=user.id)
     return [RepositorySummaryResponse(**s.__dict__) for s in summaries]
 
 
@@ -130,8 +130,8 @@ async def list_repositories(limit: int = Query(50, ge=1, le=200)) -> list[Reposi
     response_model=RepositorySummaryResponse,
     summary="Get the stored summary for a repository by URL",
 )
-async def get_repository_summary(repo_url: str = Query(...)) -> RepositorySummaryResponse:
-    summary = await memory_repository.get_summary_by_repo_url(repo_url)
+async def get_repository_summary(repo_url: str = Query(...), user: User = Depends(get_current_user)) -> RepositorySummaryResponse:
+    summary = await memory_repository.get_summary_by_repo_url(repo_url, owner_id=user.id)
     if not summary:
         raise HTTPException(
             status_code=404,
@@ -146,8 +146,8 @@ async def get_repository_summary(repo_url: str = Query(...)) -> RepositorySummar
     response_model=list[RepositoryFactResponse],
     summary="Get every stored fact for a repository",
 )
-async def get_repository_facts(repo_url: str = Query(...)) -> list[RepositoryFactResponse]:
-    facts = await memory_repository.get_facts_for_repo(repo_url)
+async def get_repository_facts(repo_url: str = Query(...), user: User = Depends(get_current_user)) -> list[RepositoryFactResponse]:
+    facts = await memory_repository.get_facts_for_repo(repo_url, owner_id=user.id)
     return [
         RepositoryFactResponse(
             id=f.id,
@@ -176,12 +176,13 @@ async def search_facts(
     q: str = Query(..., min_length=2, description="Search query"),
     repo_url: str | None = Query(None, description="Optionally scope to one repo"),
     limit: int = Query(10, ge=1, le=50),
+    user: User = Depends(get_current_user),
 ) -> list[RepositoryFactResponse]:
     keywords = [kw.strip().lower() for kw in q.split() if len(kw.strip()) >= 2]
     if not keywords:
         raise HTTPException(status_code=400, detail="Query too short — use at least one word of 2 or more characters.")
 
-    results = await memory_repository.search_facts(keywords, repo_url=repo_url, limit=limit)
+    results = await memory_repository.search_facts(keywords, repo_url=repo_url, limit=limit, owner_id=user.id)
     return [
         RepositoryFactResponse(
             id=f.id,

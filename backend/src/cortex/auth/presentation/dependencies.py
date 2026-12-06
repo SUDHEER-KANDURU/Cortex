@@ -49,10 +49,10 @@ async def get_current_user(
         )
 
     user = await auth.get_user_by_id(user_id)
-    if not user:
+    if not user or payload.get("ver") != user.token_version:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found.",
+            detail="Session is invalid or has expired.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -82,4 +82,4 @@ async def get_current_user_optional(
         return None
 
     user = await auth.get_user_by_id(user_id)
-    return user if user and user.is_active else None
+    return user if user and user.is_active and payload.get("ver") == user.token_version else None

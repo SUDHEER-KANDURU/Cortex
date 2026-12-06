@@ -10,7 +10,7 @@ These endpoints expose the unified Cortex reasoning layer:
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 
 from cortex.graph.infrastructure.dependencies import graph_repository
@@ -24,7 +24,9 @@ import structlog
 
 logger = structlog.get_logger()
 
-router = APIRouter(prefix="/reasoning", tags=["reasoning"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/reasoning", tags=["reasoning"], dependencies=[Depends(require_job_owner)])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

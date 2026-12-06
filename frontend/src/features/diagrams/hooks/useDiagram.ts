@@ -4,7 +4,7 @@
 
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getDiagramSystem,
   getDiagramModule,
@@ -24,9 +24,12 @@ export function useDiagram(jobId: string | null) {
   const [error, setError] = useState<string | null>(null);
   const [nav, setNav] = useState<DiagramNavState>({ level: 'system' });
 
+  const requestId = useRef(0);
+
   const fetchDiagram = useCallback(
     async (navState: DiagramNavState) => {
       if (!jobId) return;
+      const id = ++requestId.current;
       setIsLoading(true);
       setError(null);
       try {
@@ -38,22 +41,29 @@ export function useDiagram(jobId: string | null) {
         } else {
           result = await getDiagramSystem(jobId);
         }
-        setData(result);
+        if (id === requestId.current) setData(result);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : 'Failed to load diagram';
-        setError(message);
+        if (id === requestId.current) setError(message);
       } finally {
-        setIsLoading(false);
+        if (id === requestId.current) setIsLoading(false);
       }
     },
     [jobId]
   );
 
-  // Initial fetch
+  const invalidateRequest = useCallback(() => { requestId.current++; }, []);
+
   useEffect(() => {
-    fetchDiagram(nav);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId]);
+    invalidateRequest();
+    const system: DiagramNavState = { level: 'system' };
+    setNav(system);
+    setData(null);
+    setError(null);
+    setIsLoading(false);
+    void fetchDiagram(system);
+    return invalidateRequest;
+  }, [fetchDiagram, invalidateRequest]);
 
   // Navigation: drill into a module
   const drillToModule = useCallback(

@@ -1,4 +1,6 @@
 """Jobs API router — uses JobService via FastAPI dependency injection."""
+from hmac import compare_digest
+
 import structlog
 
 from fastapi import APIRouter, HTTPException, Query, Depends, BackgroundTasks, Header, Request
@@ -37,12 +39,12 @@ def _require_internal(x_internal_token: str | None = Header(default=None)) -> No
     This prevents any external client from arbitrarily changing job state.
     """
     secret = get_settings().internal_secret
-    if not secret:
+    if not secret or secret in {"change-me", "change-me-to-random-string"}:
         raise HTTPException(
             status_code=503,
             detail="Internal endpoints are disabled — INTERNAL_SECRET is not configured.",
         )
-    if x_internal_token != secret:
+    if not compare_digest((x_internal_token or "").encode(), secret.encode()):
         raise HTTPException(
             status_code=403,
             detail="Invalid or missing X-Internal-Token header.",
@@ -102,10 +104,10 @@ async def _post_pipeline_intelligence(job: Job) -> None:
 
     # Step 4: Persist to memory
     summarizer = RepositoryMemorySummarizer()
-    existing = await memory_repository.get_summary_by_repo_url(job.repo_url)
+    existing = await memory_repository.get_summary_by_repo_url(job.repo_url, owner_id=job.user_id)
     summary, facts = summarizer.summarize(report, existing)
 
-    await memory_repository.save_summary(summary)
+    await memory_repository.save_summary(summary, owner_id=job.user_id)
     await memory_repository.add_facts(facts)
 
     # Step 5: Index for FTS5 search
@@ -135,7 +137,7 @@ async def _run_pipeline_for_job(job: Job, service: JobService, identity_key: str
     """
     concurrency = get_jobs_concurrency_limiter()
     try:
-        from cortex.pipeline.application.orchestrator import build_default_pipeline
+        from cortex.pipeline.infrastructure.composition import build_default_pipeline
 
         await service.mark_running(job.id)
         pipeline = build_default_pipeline()
@@ -533,7 +535,7 @@ async def analyze_job(
         )
 
     try:
-        from cortex.pipeline.application.orchestrator import build_default_pipeline
+        from cortex.pipeline.infrastructure.composition import build_default_pipeline
 
         await service.mark_running(job_id)
         pipeline = build_default_pipeline()

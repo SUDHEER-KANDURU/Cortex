@@ -23,6 +23,7 @@ class User:
     phone: str | None = None
     date_of_birth: str | None = None
     gender: str | None = None
+    token_version: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -50,3 +51,4 @@ class PasswordResetToken:
     token: str
     expires_at: datetime
     used: bool = False
+    purpose: str = "reset"

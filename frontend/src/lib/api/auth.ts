@@ -70,13 +70,16 @@ export async function register(payload: RegisterPayload): Promise<RegisterRespon
   return data;
 }
 
-export async function login(payload: LoginPayload): Promise<TokenResponse> {
-  const { data } = await apiClient.post<TokenResponse>('/auth/login', payload);
-  return data;
+export async function login(payload: LoginPayload): Promise<void> {
+  await apiClient.post('/auth/login', payload);
 }
 
-export async function verifyEmail(code: string): Promise<UserResponse> {
-  const { data } = await apiClient.post<UserResponse>('/auth/verify-email', { code });
+export async function logout(): Promise<void> {
+  await apiClient.post('/auth/logout');
+}
+
+export async function verifyEmail(email: string, code: string): Promise<UserResponse> {
+  const { data } = await apiClient.post<UserResponse>('/auth/verify-email', { email, code });
   return data;
 }
 
@@ -90,14 +93,13 @@ export async function forgotPassword(email: string): Promise<MessageResponse> {
   return data;
 }
 
-export async function resetPassword(code: string, password: string): Promise<MessageResponse> {
-  const { data } = await apiClient.post<MessageResponse>('/auth/reset-password', { code, password });
+export async function resetPassword(email: string, code: string, password: string): Promise<MessageResponse> {
+  const { data } = await apiClient.post<MessageResponse>('/auth/reset-password', { email, code, password });
   return data;
 }
 
-export async function refreshTokens(refreshToken: string): Promise<TokenResponse> {
-  const { data } = await apiClient.post<TokenResponse>('/auth/refresh', { refresh_token: refreshToken });
-  return data;
+export async function refreshTokens(): Promise<void> {
+  await apiClient.post('/auth/refresh', {});
 }
 
 export async function getMe(): Promise<UserResponse> {

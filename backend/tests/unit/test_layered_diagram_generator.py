@@ -23,7 +23,6 @@ Invariants tested:
 from __future__ import annotations
 
 import pytest
-from cortex.graph.domain.entities import NodeType
 from cortex.pipeline.infrastructure.ast_parser import (
     Language,
     ParsedClass,
@@ -444,3 +443,19 @@ def test_T15_top_level_module_extraction(path: str, expected: str) -> None:
         f"For path {path!r} expected module {expected!r}, "
         f"got {_top_level_module(path)!r}"
     )
+
+
+def test_large_package_splits_into_navigable_subpackages():
+    files = [
+        ParsedFile(path=f"src/product/{area}/file_{i}.py",
+                   language=Language.PYTHON, line_count=20)
+        for area in ("api", "services", "models")
+        for i in range(20)
+    ]
+    files.append(ParsedFile(path="src/product/bootstrap.py", language=Language.PYTHON))
+    generator = _gen(files)
+    view = generator.generate_system_view()
+    assert {node.label: node.file_count for node in view.nodes} == {
+        "product": 1, "api": 20, "services": 20, "models": 20,
+    }
+    assert generator.generate_module_detail("services").nodes

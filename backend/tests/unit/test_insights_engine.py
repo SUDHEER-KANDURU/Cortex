@@ -14,14 +14,12 @@ Covers:
 """
 
 from __future__ import annotations
-import pytest
-from unittest.mock import MagicMock
 from datetime import datetime, timezone
 
 from cortex.graph.domain.entities import GraphNode, GraphEdge, NodeType, RelationshipType
 from cortex.insights.application.engine import InsightsEngine
 from cortex.insights.application.file_classifier import FileClassifier, FileCategory
-from cortex.insights.application.language_rules import get_rules, PythonRules, JavaRules
+from cortex.insights.application.language_rules import get_rules
 from cortex.insights.domain.entities import IssueSeverity, IssueCategory
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -800,3 +798,43 @@ class TestCyclomaticComplexity:
                      if i.category == IssueCategory.COMPLEXITY
                      and "cyclomatic" in i.title.lower()]
         assert len(cc_issues) == 0, f"False positive cyclomatic issue: {cc_issues}"
+
+
+def test_insights_count_endpoints_and_disclose_parse_failures():
+    from cortex.pipeline.infrastructure.ast_parser import Language, ParsedFile, ParsedFunction
+    from cortex.pipeline.infrastructure.graph_builder import GraphBuilder
+
+    files = [
+        ParsedFile(
+            path="src/example.py", language=Language.PYTHON, line_count=20,
+            functions=[ParsedFunction(
+                name="read_data", file_path="src/example.py", line_start=1,
+                line_end=20, is_endpoint=True, cyclomatic_complexity=1,
+            )],
+        ),
+        ParsedFile(path="src/broken.py", language=Language.PYTHON,
+                   parse_errors=["SyntaxError: expected a statement"]),
+    ]
+    graph = GraphBuilder("job", "https://github.com/example/repo").build(files)
+    report = InsightsEngine().compute("job", graph.repo_url, graph.nodes, graph.edges)
+    assert report.stats["functions"] == 1
+    assert report.coverage.source_files == 2
+    assert report.coverage.analyzed_files == 1
+    assert report.coverage.skipped_files == 1
+    assert report.coverage.coverage_pct == 0.5
+
+
+def test_nested_callable_does_not_inflate_outer_function_metrics():
+    from cortex.pipeline.infrastructure.ast_parser import PythonASTParser
+
+    result = PythonASTParser().parse(
+        "def outer():\n"
+        "    def later(flag):\n"
+        "        if flag:\n"
+        "            perform_work()\n"
+        "    return later\n",
+        "src/scopes.py",
+    )
+    outer = result.functions[0]
+    assert outer.cyclomatic_complexity == 1
+    assert outer.call_count == 0

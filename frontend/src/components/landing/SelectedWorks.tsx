@@ -19,37 +19,34 @@ function ArchitectureDemoVisual({ onStart }: { onStart?: (startFn: () => void) =
     if (!onStart) return
     onStart(() => {
       let n = 0
-      // Animate root first, then children one by one
+      let edgeTimer: ReturnType<typeof setInterval> | undefined
+      let pulseTimer: ReturnType<typeof setInterval> | undefined
       const nodeTimer = setInterval(() => {
         if (document.visibilityState === 'hidden') return
-        n += 1
-        setNodeStep(n)
-        if (n >= 5) {
-          clearInterval(nodeTimer)
-          // Then draw edges one by one
-          let e = 0
-          const edgeTimer = setInterval(() => {
+        setNodeStep(++n)
+        if (n < 5) return
+        clearInterval(nodeTimer)
+        let e = 0
+        edgeTimer = setInterval(() => {
+          if (document.visibilityState === 'hidden') return
+          setEdgeStep(++e)
+          if (e < 4) return
+          clearInterval(edgeTimer)
+          let p = 0
+          pulseTimer = setInterval(() => {
             if (document.visibilityState === 'hidden') return
-            e += 1
-            setEdgeStep(e)
-            if (e >= 4) {
-              clearInterval(edgeTimer)
-              // Pulse active edge
-              let p = 0
-              const pulseTimer = setInterval(() => {
-                if (document.visibilityState === 'hidden') return
-                p = (p + 1) % 4
-                setActiveEdge(p)
-              }, 700)
-              return () => clearInterval(pulseTimer)
-            }
-          }, 180)
-        }
+            p = (p + 1) % 4
+            setActiveEdge(p)
+          }, 700)
+        }, 180)
       }, 200)
-      return () => clearInterval(nodeTimer)
+      return () => {
+        clearInterval(nodeTimer)
+        clearInterval(edgeTimer)
+        clearInterval(pulseTimer)
+      }
     })
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [onStart])
 
   // Layout: 1 root at top-center, 4 children in a row below
   // SVG viewBox: 0 0 280 130

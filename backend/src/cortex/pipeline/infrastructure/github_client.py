@@ -9,6 +9,7 @@ import httpx
 import structlog
 
 from cortex.config import get_settings
+from shared.github_url import parse_github_url
 from shared.exceptions import InfrastructureError
 
 logger = structlog.get_logger()
@@ -144,6 +145,7 @@ class GitHubClient:
     def __init__(self) -> None:
         settings = get_settings()
         self._token = settings.github_token
+        self._allow_private_repos = settings.allow_private_repos
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -164,17 +166,13 @@ class GitHubClient:
         await self._client.aclose()
 
     def parse_repo_url(self, url: str) -> tuple[str, str]:
-        url = url.rstrip("/").removesuffix(".git")
-        parts = url.replace("https://github.com/", "").split("/")
-        if len(parts) < 2:
-            raise ValueError(
-                f"Cannot parse GitHub URL: {url}. "
-                f"Expected format: https://github.com/owner/repo"
-            )
-        return parts[0], parts[1]
+        reference = parse_github_url(url)
+        return reference.owner, reference.display_name
 
     async def get_repo_info(self, owner: str, repo: str) -> RepoInfo:
         data = await self._get(f"/repos/{owner}/{repo}")
+        if not self._allow_private_repos and data.get("private") is not False:
+            raise InfrastructureError("Private repositories are disabled for this Cortex deployment.")
         return RepoInfo(
             owner=owner,
             name=repo,

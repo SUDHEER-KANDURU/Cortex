@@ -24,12 +24,14 @@ from cortex.insights.application.security_analyzer import SecurityAnalyzer
 from cortex.insights.application.testing_analyzer import TestingAnalyzer
 from cortex.jobs.infrastructure.dependencies import job_repository
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 
 logger = structlog.get_logger()
 
-router = APIRouter(prefix="/overview", tags=["overview"])
+from cortex.jobs.presentation.ownership import require_job_owner
+
+router = APIRouter(prefix="/overview", tags=["overview"], dependencies=[Depends(require_job_owner)])
 
 
 # ─── Response Models ──────────────────────────────────────────────────────────
@@ -671,7 +673,7 @@ class DeltaResponse(BaseModel):
 async def get_delta(job_id: str) -> DeltaResponse:
     """Get the delta report comparing this analysis to the previous one."""
     from cortex.memory.application.delta_analyzer import DeltaAnalyzer
-    from cortex.memory.infrastructure.dependencies import memory_repository
+    from cortex.memory.application.summarizer import RepositoryMemorySummarizer
 
     job = await job_repository.get_by_id(job_id)
     if not job:
@@ -687,12 +689,29 @@ async def get_delta(job_id: str) -> DeltaResponse:
     engine = InsightsEngine()
     report = engine.compute(job_id=job_id, repo_url=job.repo_url, nodes=nodes, edges=edges)
 
-    # Get previous summary
-    previous_summary = await memory_repository.get_summary_by_repo_url(job.repo_url)
+    history = await job_repository.get_by_repo_url(job.repo_url, user_id=job.user_id)
+    older = sorted(
+        (candidate for candidate in history
+         if candidate.user_id == job.user_id and candidate.status.value == "completed"
+         and (candidate.created_at, candidate.id) < (job.created_at, job.id)),
+        key=lambda candidate: (candidate.created_at, candidate.id),
+        reverse=True,
+    )
+    previous_summary = None
+    previous_dimensions = {}
+    if older:
+        candidate = older[0]
+        previous_nodes = await graph_repository.get_nodes_by_job(candidate.id)
+        if previous_nodes:
+            previous_edges = await graph_repository.get_edges_by_job(candidate.id)
+            previous_report = engine.compute(
+                job_id=candidate.id, repo_url=job.repo_url, nodes=previous_nodes, edges=previous_edges,
+            )
+            previous_summary, _ = RepositoryMemorySummarizer().summarize(previous_report, None)
+            previous_summary.analysis_count = len(older)
+            previous_dimensions = {dimension.name: dimension.score for dimension in previous_report.dimensions}
 
-    # Compute delta
-    analyzer = DeltaAnalyzer()
-    delta = analyzer.compute_delta(report, previous_summary)
+    delta = DeltaAnalyzer().compute_delta(report, previous_summary, previous_dimensions)
 
     # Build response
     overall_change = None

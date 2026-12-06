@@ -202,7 +202,7 @@ class TestGrouping:
         c = concerns[0]
         assert c.signal_count == 3
         assert c.severity == IssueSeverity.HIGH
-        assert "doing too much" in c.title.lower()
+        assert "complexity" in c.title.lower()
 
     def test_unrelated_problems_stay_separate(self):
         issues = [

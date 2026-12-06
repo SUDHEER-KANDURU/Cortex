@@ -575,16 +575,18 @@ class PythonASTParser(LanguageParser):
 
         # ── Cyclomatic complexity (McCabe) ────────────────────────────────────
         branch_count  = 0
-        nesting_depth = 0
         call_count    = 0
         max_depth     = 0
         calls_made: list[str] = []
 
         def _walk_complexity(subtree: ast.AST, depth: int) -> None:
-            nonlocal branch_count, nesting_depth, call_count, max_depth
+            nonlocal branch_count, call_count, max_depth
             max_depth = max(max_depth, depth)
 
             for child in ast.iter_child_nodes(subtree):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    # Nested definitions have their own scope and metrics.
+                    continue
                 if isinstance(child, (ast.If, ast.IfExp)):
                     branch_count += 1
                     _walk_complexity(child, depth + 1)
@@ -597,7 +599,7 @@ class PythonASTParser(LanguageParser):
                 elif isinstance(child, ast.ExceptHandler):
                     branch_count += 1
                     _walk_complexity(child, depth + 1)
-                elif isinstance(child, ast.With):
+                elif isinstance(child, (ast.With, ast.AsyncWith)):
                     _walk_complexity(child, depth + 1)
                 elif isinstance(child, ast.BoolOp):
                     branch_count += len(child.values) - 1
@@ -627,7 +629,7 @@ class PythonASTParser(LanguageParser):
                 else:
                     _walk_complexity(child, depth)
 
-        _walk_complexity(node, 0)
+        _walk_complexity(ast.Module(body=node.body, type_ignores=[]), 0)
         cyclomatic = 1 + branch_count
 
         # Deduplicate calls (keep unique call targets)

@@ -740,6 +740,7 @@ interface Props {
 
 export default function InsightsDashboard({ report }: Props) {
   const [exporting, setExporting] = useState(false);
+  const [showSignals, setShowSignals] = useState(false);
   const prefersReduced = useReducedMotion();
 
   const handleExport = useCallback(async () => {
@@ -761,9 +762,26 @@ export default function InsightsDashboard({ report }: Props) {
     ? Math.round((report.stats.documented_fns / report.stats.functions) * 100)
     : 100;
 
-  const totalIssues   = report.issues.length;
-  const criticalCount = report.stats.critical_issues ?? 0;
-  const highCount     = report.stats.high_issues ?? 0;
+  const grouped = useMemo(() => (report.concerns ?? []).flatMap(concern => {
+    const first = concern.signals[0];
+    if (!first) return [];
+    return [{
+      ...first,
+      title: concern.title,
+      description: concern.summary,
+      severity: concern.severity,
+      recommendation: concern.recommendation,
+      confidence: concern.confidence,
+      context_factors: concern.context_factors,
+    }];
+  }), [report.concerns]);
+  const hasGroups = grouped.length > 0 && grouped.length < report.issues.length;
+  const findings = hasGroups && !showSignals ? grouped : report.issues;
+  const totalIssues = findings.length;
+  const criticalCount = findings.filter(finding => finding.severity === 'critical').length;
+  const highCount = findings.filter(finding => finding.severity === 'high').length;
+  const mediumCount = findings.filter(finding => finding.severity === 'medium').length;
+  const lowCount = findings.filter(finding => finding.severity === 'low').length;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20, padding: '4px 0' }}>
@@ -791,6 +809,10 @@ export default function InsightsDashboard({ report }: Props) {
             · {Math.round((report.overall_confidence ?? 1) * 100)}% confidence
           </p>
 
+          <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+            Findings are source observations for review. Severity indicates review priority.
+          </p>
+
           {/* Grade badge + issue summary — single neutral row */}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <span style={{
@@ -802,7 +824,7 @@ export default function InsightsDashboard({ report }: Props) {
             </span>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>·</span>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {totalIssues} issue{totalIssues !== 1 ? 's' : ''}
+              {totalIssues} static finding{totalIssues !== 1 ? 's' : ''}
               {criticalCount > 0 && (
                 <span style={{ color: SEV.critical, fontWeight: 700 }}>
                   {' '}({criticalCount} critical)
@@ -849,8 +871,8 @@ export default function InsightsDashboard({ report }: Props) {
           { label: 'Doc Coverage',   value: `${docCovPct}%` },
           { label: 'Critical',       value: criticalCount },
           { label: 'High',           value: highCount },
-          { label: 'Medium',         value: report.stats.medium_issues },
-          { label: 'Low',            value: report.stats.low_issues ?? 0 },
+          { label: 'Medium',         value: mediumCount },
+          { label: 'Low',            value: lowCount },
         ].map(({ label, value }) => (
           <div key={label} style={{
             background: 'var(--glass-card)',
@@ -883,8 +905,13 @@ export default function InsightsDashboard({ report }: Props) {
             Coverage
           </span>
           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            {report.coverage.analyzed_files} of {Math.max(report.coverage.analyzed_files, report.coverage.source_files)} source files analysed
+            {report.coverage.analyzed_files} of {report.coverage.source_files} fetched source files analyzed
           </span>
+          {report.coverage.skipped_files > 0 && (
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              {report.coverage.skipped_files} skipped or failed to parse
+            </span>
+          )}
           {report.coverage.test_files > 0 && (
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
               · {report.coverage.test_files} test files excluded
@@ -960,7 +987,12 @@ export default function InsightsDashboard({ report }: Props) {
       </div>
 
       {/* ── Issues ── */}
-      <IssuesPanel issues={report.issues} />
+      {hasGroups && (
+        <button type="button" aria-pressed={showSignals} onClick={() => setShowSignals(value => !value)}>
+          {showSignals ? 'Show grouped findings' : 'Show individual signals'}
+        </button>
+      )}
+      <IssuesPanel issues={findings} />
 
     </div>
   );

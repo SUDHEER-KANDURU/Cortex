@@ -190,8 +190,9 @@ class InsightsEngine:
             if cf.category == FileCategory.TEST
         }
 
-        # Restrict analysis to source files
-        source_files = [f for f in file_nodes if f.id in source_file_ids]
+        source_candidates = [f for f in file_nodes if f.id in source_file_ids]
+        source_files = [f for f in source_candidates if not _bool(f, "parse_failed")]
+        source_file_ids = {file.id for file in source_files}
         test_files   = [f for f in file_nodes if f.id in test_file_ids]
 
         # Map class/function nodes back to their parent file
@@ -223,7 +224,9 @@ class InsightsEngine:
 
         # Assign class/function node lists BEFORE the fallback resolution
         all_classes   = by_type[NodeType.CLASS]
-        all_functions = by_type[NodeType.FUNCTION]
+        all_functions = (
+            by_type[NodeType.FUNCTION] + by_type[NodeType.METHOD] + by_type[NodeType.ENDPOINT]
+        )
 
         # Fallback: for any function/class not mapped via edges,
         # use the "file" property stored by the graph builder
@@ -273,18 +276,21 @@ class InsightsEngine:
                 return file_path_to_lang[file_prop]
             return dominant_lang
 
-        # ── Build coverage object ─────────────────────────────────────────────
+        # Coverage is based on discovered files, including files skipped before parsing.
+        skipped_before_parse = sum(
+            _int(node, "files_skipped_before_parse") for node in by_type[NodeType.REPOSITORY]
+        )
         coverage = AnalysisCoverage(
-            total_files_in_repo=len(file_nodes),
-            source_files=len(source_files),
+            total_files_in_repo=len(file_nodes) + skipped_before_parse,
+            source_files=len(source_candidates),
             test_files=len(test_files),
             generated_files=sum(1 for cf in classified.values() if cf.category == FileCategory.GENERATED),
             vendor_files=sum(1 for cf in classified.values() if cf.category == FileCategory.VENDOR),
             config_files=sum(1 for cf in classified.values() if cf.category in (FileCategory.CONFIG, FileCategory.DOCS)),
             unsupported_files=sum(1 for cf in classified.values() if cf.category == FileCategory.UNKNOWN),
             analyzed_files=len(source_files),
-            skipped_files=0,
-            coverage_pct=1.0 if not source_files else 1.0,  # all fetched source files analysed
+            skipped_files=skipped_before_parse + len(source_candidates) - len(source_files),
+            coverage_pct=len(source_files) / len(source_candidates) if source_candidates else 0.0,
             languages_detected=list(lang_counts.keys()),
         )
 
@@ -503,11 +509,9 @@ class InsightsEngine:
                     severity=IssueSeverity.CRITICAL,
                     title="Critical cyclomatic complexity",
                     description=(
-                        f"This function contains {cyclomatic} independent execution paths — "
-                        f"meaning a complete test suite needs at least {cyclomatic} test cases "
-                        f"just to cover every branch once. McCabe's research found that functions "
-                        f"above 15 paths have statistically higher defect rates and are "
-                        f"effectively impossible to fully test."
+                        f"The parser measured cyclomatic complexity {cyclomatic}, above the "
+                        f"configured threshold of {T.CYCLOMATIC_CRITICAL.value}. This is a "
+                        "structural signal for reviewing control flow and test coverage."
                     ),
                     recommendation=(
                         f"Break this function into smaller pieces, each handling one decision. "
@@ -550,12 +554,8 @@ class InsightsEngine:
                     severity=IssueSeverity.MEDIUM,
                     title="Moderate cyclomatic complexity",
                     description=(
-                        f"This function has {cyclomatic} independent decision points (if/else, "
-                        f"loops, and boolean operators), which is above the recommended limit of 5. "
-                        f"Each decision point doubles the number of paths a reader — and your test "
-                        f"suite — must account for, so the function is still followable today but is "
-                        f"one or two edits away from becoming genuinely hard to reason about. "
-                        f"Catching it now is far cheaper than untangling it later."
+                        f"The parser measured cyclomatic complexity {cyclomatic}. "
+                        "Review whether the branching warrants additional tests or simplification."
                     ),
                     recommendation=(
                         "Review whether each condition is truly necessary at this level. "
@@ -1737,7 +1737,7 @@ class InsightsEngine:
             "",
             f"**Score: {report.overall_score}/100  Grade: {report.overall_grade}  Confidence: {round(report.overall_confidence*100)}%**",
             "",
-            f"Analysis coverage: {round(report.coverage.coverage_pct*100,1)}%  "
+            f"Fetched source parse coverage: {round(report.coverage.coverage_pct*100,1)}%  "
             f"Source files: {report.coverage.source_files}  "
             f"Test files: {report.coverage.test_files}  "
             f"Generated excluded: {report.coverage.generated_files}",
@@ -1750,7 +1750,8 @@ class InsightsEngine:
         for d in report.dimensions:
             lines.append(f"| {d.name} | {d.score}/100 | {d.grade} | {round(d.confidence*100)}% | {d.summary} |")
 
-        lines += ["", "## Issues", ""]
+        lines += ["", "## Static findings", "",
+                  "Severity indicates review priority based on source measurements and heuristic rules.", ""]
         if not report.issues:
             lines.append("✅ No issues detected.")
         else:

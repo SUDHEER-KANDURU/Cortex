@@ -135,7 +135,12 @@ class AnswerValidationError(ValueError):
         super().__init__("; ".join(errors))
 
 
-def validate_answer(answer: CortexAnswer) -> list[str]:
+def validate_answer(
+    answer: CortexAnswer,
+    *,
+    source_files: dict[str, int | None] | None = None,
+    node_files: dict[str, str] | None = None,
+) -> list[str]:
     """Check a `CortexAnswer` against the answer contract, returning violations.
 
     Enforces (Req 4.3, Req 5.5):
@@ -165,6 +170,23 @@ def validate_answer(answer: CortexAnswer) -> list[str]:
             if not claim.evidence:
                 errors.append(f"{loc} has no evidence: {claim.text!r}")
                 continue
+
+            for evidence in claim.evidence:
+                start, end = evidence.line_start, evidence.line_end
+                if (start is not None and start < 1) or (
+                    end is not None and (end < 1 or (start is not None and end < start))
+                ):
+                    errors.append(f"{loc} has an invalid evidence range")
+                if source_files is not None:
+                    if evidence.file_path not in source_files:
+                        errors.append(f"{loc} cites an unknown file: {evidence.file_path}")
+                    elif (maximum := source_files[evidence.file_path]) is not None and (
+                        (start is not None and start > maximum) or (end is not None and end > maximum)
+                    ):
+                        errors.append(f"{loc} cites lines beyond the end of {evidence.file_path}")
+                if node_files is not None and evidence.node_id is not None:
+                    if node_files.get(evidence.node_id) != evidence.file_path:
+                        errors.append(f"{loc} cites a node outside the evidence file")
 
             # Req 5.5: a FACT must rest on directly-extracted structural
             # evidence. We require every evidence item on a FACT to point at a

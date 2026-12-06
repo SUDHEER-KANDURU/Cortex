@@ -24,6 +24,7 @@ function ResetPasswordContent() {
 
   const [state, setState] = useState<PageState>('form');
   const [token, setToken] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
@@ -46,6 +47,7 @@ function ResetPasswordContent() {
   const validate = useCallback((): boolean => {
     const errors: Record<string, string> = {};
 
+    if (!email.trim()) errors.email = 'Email is required.';
     if (!password) errors.password = 'Password is required.';
     else if (password.length < 8) errors.password = 'At least 8 characters.';
     if (!confirmPassword) errors.confirmPassword = 'Please confirm your password.';
@@ -53,7 +55,7 @@ function ResetPasswordContent() {
 
     setFieldErrors(errors);
     return Object.keys(errors).length === 0;
-  }, [password, confirmPassword]);
+  }, [email, password, confirmPassword]);
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,7 +65,7 @@ function ResetPasswordContent() {
 
     setIsSubmitting(true);
     try {
-      await authApi.resetPassword(token, password);
+      await authApi.resetPassword(email.trim(), token, password);
       setState('success');
       // Cleanup
       sessionStorage.removeItem('cortex_reset_token');
@@ -73,7 +75,7 @@ function ResetPasswordContent() {
     } finally {
       setIsSubmitting(false);
     }
-  }, [token, password, validate]);
+  }, [email, token, password, validate]);
 
   return (
     <AuthLayout
@@ -112,6 +114,18 @@ function ResetPasswordContent() {
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              <label className="block text-sm">
+                Email address
+                <input
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={event => setEmail(event.target.value)}
+                  className="mt-1 w-full rounded-md border bg-transparent p-2"
+                />
+                {fieldErrors.email && <span role="alert">{fieldErrors.email}</span>}
+              </label>
 
               {/* New Password */}
               <div>

@@ -57,7 +57,6 @@ from cortex.reasoning.domain.answer import (
 from tests.integration.test_reference_repos import (
     PYTHON_REPO,
     REFERENCE_REPOS,
-    AnalyzedRepo,
     _analyze,
     _param,
 )

@@ -153,9 +153,6 @@ class GraphBuilder:
         file_nodes: dict[str, GraphNode] = {}
 
         for parsed_file in parsed_files:
-            if parsed_file.has_errors() and not parsed_file.classes:
-                continue
-
             file_node = self._create_file_node(parsed_file)
             result.nodes.append(file_node)
             file_nodes[parsed_file.path] = file_node
@@ -178,8 +175,8 @@ class GraphBuilder:
 
         # Step 4 — Create class and function nodes and import edges
         for parsed_file in parsed_files:
-            file_node = file_nodes.get(parsed_file.path)
-            if not file_node:
+            file_node = file_nodes[parsed_file.path]
+            if parsed_file.has_errors() and not parsed_file.classes:
                 continue
 
             for parsed_class in parsed_file.classes:
@@ -477,6 +474,7 @@ class GraphBuilder:
                 "functions": len(parsed_file.functions),
                 "imports": len(parsed_file.imports),
                 "is_test_file": parsed_file.is_test_file,
+                "parse_failed": parsed_file.has_errors(),
                 "is_config_file": parsed_file.is_config_file,
                 "total_complexity": parsed_file.total_complexity(),
                 "max_complexity": parsed_file.max_complexity(),
@@ -582,13 +580,21 @@ class GraphBuilder:
         target: GraphNode,
         relationship: RelationshipType,
     ) -> GraphEdge:
-        """Create an edge between two nodes."""
+        """Record the evidence available at the originating node."""
+        source_path = source.properties.get("file") or source.properties.get("path")
+        source_line = source.properties.get("line")
+        provenance = {"source_node_id": source.id, "resolution": "resolved"}
+        if isinstance(source_path, str) and source.node_type not in {NodeType.REPOSITORY, NodeType.MODULE}:
+            provenance["source_file"] = source_path
+        if isinstance(source_line, int) and source_line > 0:
+            provenance["source_symbol_line"] = source_line
         return GraphEdge(
             id=str(uuid.uuid4()),
             source_id=source.id,
             target_id=target.id,
             relationship=relationship,
             job_id=self._job_id,
+            properties=provenance,
         )
 
     def _detect_modules(

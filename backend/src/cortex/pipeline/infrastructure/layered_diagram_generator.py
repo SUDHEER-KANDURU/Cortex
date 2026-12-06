@@ -15,7 +15,7 @@ Architecture model, not a dependency dump
 The system view must answer "how is this codebase organised?" not
 "show every file and import".  Key invariants enforced here:
 
-  • One node per TOP-LEVEL architectural module (not every subdirectory).
+  • One node per architectural module, with dominant modules split into subpackages.
   • Edges are AGGREGATED: multiple file-level imports between the same two
     modules produce exactly ONE edge with a weight counter — never duplicates.
   • MIN_EDGE_WEIGHT is 1 (not 2).  A single cross-module import IS an
@@ -35,7 +35,7 @@ The system view must answer "how is this codebase organised?" not
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -117,6 +117,8 @@ class DiagramResult:
     cycles: list[list[str]] = field(default_factory=list)
     breadcrumb: list[dict[str, str]] = field(default_factory=list)
     drilldown_targets: list[dict[str, str]] = field(default_factory=list)
+    omitted_nodes: int = 0
+    omitted_edges: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -127,6 +129,8 @@ class DiagramResult:
             "cycles": self.cycles,
             "breadcrumb": self.breadcrumb,
             "drilldownTargets": self.drilldown_targets,
+            "omittedNodes": self.omitted_nodes,
+            "omittedEdges": self.omitted_edges,
         }
 
 
@@ -234,6 +238,10 @@ _LAYER_ORDER: list[str] = [
 # System-view caps — keep the diagram readable.
 MAX_SYSTEM_NODES = 20
 MAX_SYSTEM_EDGES = 30
+DOMINANT_MODULE_SHARE = 0.40
+MIN_FILES_FOR_SHARE_SPLIT = 8
+MODULE_SPLIT_FILE_LIMIT = 30
+MAX_MODULE_SPLIT_DEPTH = 3
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -277,7 +285,7 @@ def _top_level_module(path: str) -> str:
         if p not in _GENERIC_CONTAINERS and "." not in p:
             return p
 
-    return parts[0] if parts else "root"
+    return next((part for part in reversed(parts[:-1]) if part not in _GENERIC_CONTAINERS), "root")
 
 
 def _classify_layer_from_paths(file_paths: list[str]) -> str:
@@ -399,11 +407,32 @@ class LayeredDiagramGenerator:
         self._file_to_module: dict[str, str] = {}
         # module_name → list of file paths (for layer classification)
         self._module_file_paths: dict[str, list[str]] = defaultdict(list)
-        for f in self._files:
-            path = str(f.properties.get("path", f.label))
-            mod = _top_level_module(path)
-            self._file_to_module[f.id] = mod
-            self._module_file_paths[mod].append(path)
+        groups: dict[str, list[tuple[GraphNode, str]]] = defaultdict(list)
+        for file in self._files:
+            path = str(file.properties.get("path", file.label)).replace(chr(92), "/")
+            name = _top_level_module(path)
+            directories = path.split("/")[:-1]
+            anchor = (
+                "/".join(directories[:directories.index(name) + 1])
+                if name in directories else "/".join(directories) or "."
+            )
+            groups[anchor].append((file, path))
+
+        if len(groups) < MAX_SYSTEM_NODES:
+            groups = self._split_dominant_modules(groups)
+
+        labels = Counter(path.rsplit("/", 1)[-1] for path in groups)
+        self._canonical_module_paths: dict[str, str] = {}
+        for anchor, files in sorted(groups.items()):
+            short = anchor.rsplit("/", 1)[-1]
+            if anchor == ".":
+                module = "." if labels["root"] else "root"
+            else:
+                module = anchor if labels[short] > 1 else short
+            self._canonical_module_paths[module] = anchor
+            for file, path in files:
+                self._file_to_module[file.id] = module
+                self._module_file_paths[module].append(path)
 
         # class_id → file_id
         self._class_to_file: dict[str, str] = {}
@@ -429,6 +458,41 @@ class LayeredDiagramGenerator:
                         self._function_to_class[tgt.id] = src.id
 
     # ── Level 1: System View ──────────────────────────────────────────────────
+
+    def _split_dominant_modules(
+        self, groups: dict[str, list[tuple[GraphNode, str]]],
+    ) -> dict[str, list[tuple[GraphNode, str]]]:
+        total = len(self._files)
+        depths = dict.fromkeys(groups, 0)
+        pending = set(groups)
+        while pending:
+            anchor = min(pending, key=lambda key: (-len(groups[key]), key))
+            pending.remove(anchor)
+            files = groups[anchor]
+            dominant = len(files) > MODULE_SPLIT_FILE_LIMIT or (
+                len(files) >= MIN_FILES_FOR_SHARE_SPLIT and len(files) > total * DOMINANT_MODULE_SHARE
+            )
+            if not dominant or depths[anchor] >= MAX_MODULE_SPLIT_DEPTH:
+                continue
+            children: dict[str, list[tuple[GraphNode, str]]] = defaultdict(list)
+            prefix_length = 0 if anchor == "." else len(anchor.split("/"))
+            for file, path in files:
+                segments = path.split("/")[:-1]
+                child = next((
+                    "/".join(segments[:index + 1])
+                    for index in range(prefix_length, len(segments))
+                    if segments[index] not in _GENERIC_CONTAINERS
+                ), anchor)
+                children[child].append((file, path))
+            if len(children) < 2 or len(groups) - 1 + len(children) > MAX_SYSTEM_NODES:
+                continue
+            del groups[anchor]
+            for child, members in children.items():
+                groups[child] = members
+                if child != anchor:
+                    depths[child] = depths[anchor] + 1
+                    pending.add(child)
+        return groups
 
     def generate_system_view(self, repo_name: str = "") -> DiagramResult:
         """One node per top-level architectural module, aggregated edges.
@@ -491,7 +555,7 @@ class LayeredDiagramGenerator:
                 function_count=fn_count,
                 line_count=line_count,
                 layer=layer,
-                properties={"endpoint_count": endpoint_count},
+                properties={"endpoint_count": endpoint_count, "module_path": self._canonical_module_paths[mod_name]},
             ))
 
         # ── Rank by architectural significance and cap ────────────────────────
@@ -503,8 +567,6 @@ class LayeredDiagramGenerator:
         pre_nodes.sort(key=_significance, reverse=True)
         nodes = pre_nodes[:MAX_SYSTEM_NODES]
         hidden_count = len(pre_nodes) - len(nodes)
-
-        kept_module_names: set[str] = {n.label for n in nodes}
 
         # ── Aggregate cross-module IMPORTS/DEPENDS_ON edges ───────────────────
         # Count raw imports per (source_module, target_module) pair.
@@ -521,16 +583,13 @@ class LayeredDiagramGenerator:
                 continue
             if src_mod in _skip or tgt_mod in _skip:
                 continue
-            # Only count edges between modules that survived the cap.
-            if src_mod not in kept_module_names or tgt_mod not in kept_module_names:
-                continue
             pair_count[(src_mod, tgt_mod)] += 1
 
         # Collapse bidirectional pairs: keep the dominant direction, mark ↔.
         seen_pairs: set[frozenset[str]] = set()
         collapsed: list[tuple[str, str, int, bool]] = []  # (src, tgt, count, bidir)
 
-        for (src, tgt), count in sorted(pair_count.items(), key=lambda x: -x[1]):
+        for (src, tgt), count in sorted(pair_count.items(), key=lambda item: (-item[1], item[0])):
             key = frozenset({src, tgt})
             if key in seen_pairs:
                 continue
@@ -582,16 +641,12 @@ class LayeredDiagramGenerator:
                 node.health = "critical"
                 node.health_reason = "Circular dependency detected"
 
-        cycle_pairs: set[tuple[str, str]] = set()
-        for cycle in cycles:
-            for i in range(len(cycle)):
-                a, b = cycle[i], cycle[(i + 1) % len(cycle)]
-                cycle_pairs.add((a, b))
-                cycle_pairs.add((b, a))
-
+        cycle_by_node = {
+            node_id: index for index, cycle in enumerate(cycles) for node_id in cycle
+        }
         for edge in edges:
-            if (edge.source, edge.target) in cycle_pairs:
-                edge.is_cycle = True
+            index = cycle_by_node.get(edge.source)
+            edge.is_cycle = index is not None and index == cycle_by_node.get(edge.target)
 
         # ── Health scoring (god class / large module) ─────────────────────────
         for node in nodes:
@@ -605,21 +660,17 @@ class LayeredDiagramGenerator:
                 )
                 if max_methods > 20:
                     node.health = "warning"
-                    node.health_reason = f"God class detected ({max_methods} methods)"
+                    node.health_reason = f"Class exceeds method-count threshold ({max_methods} methods)"
                 elif node.file_count > 20:
                     node.health = "warning"
                     node.health_reason = f"Large module ({node.file_count} files)"
 
         drilldown = [
             {"id": n.id, "label": n.label, "type": "module"}
-            for n in nodes
+            for n in pre_nodes
         ]
         if hidden_count:
-            drilldown.append({
-                "id": "_hidden",
-                "label": f"+{hidden_count} more modules",
-                "type": "info",
-            })
+            drilldown.append({"id": "_hidden", "label": f"+{hidden_count} more modules", "type": "info"})
 
         return DiagramResult(
             level="system",
@@ -629,6 +680,8 @@ class LayeredDiagramGenerator:
             cycles=cycles,
             breadcrumb=[{"label": repo_name or "System", "level": "system"}],
             drilldown_targets=drilldown,
+            omitted_nodes=hidden_count,
+            omitted_edges=len(collapsed) - len(edges),
         )
 
     # ── Level 2: Module Detail ────────────────────────────────────────────────
@@ -668,7 +721,7 @@ class LayeredDiagramGenerator:
             lines   = int(c.properties.get("lines", 0))
             health, health_reason = "healthy", ""
             if methods > 20:
-                health, health_reason = "critical", f"God class: {methods} methods"
+                health, health_reason = "warning", f"Class exceeds method-count threshold ({methods} methods)"
             elif methods > 12:
                 health, health_reason = "warning",  f"Large class: {methods} methods"
 
@@ -690,24 +743,24 @@ class LayeredDiagramGenerator:
                 properties={"file": file_id},
             ))
 
-        # File nodes that have no classes (scripted files, config, etc.)
-        class_file_ids = {self._class_to_file.get(c.id) for c in mod_classes}
+        # Imports are attached to file nodes, including class-only files.
         for f in mod_files:
-            fn_count  = int(f.properties.get("functions", 0))
-            cls_count = int(f.properties.get("classes", 0))
-            if f.id in class_file_ids and fn_count == 0:
-                continue
-            if fn_count == 0 and cls_count == 0:
-                continue
             fp = str(f.properties.get("path", f.label))
-            sub_layer = _classify_layer_from_paths([fp])
             nodes.append(DiagramNode(
                 id=f.id,
-                label=f.label,
+                label=fp.removeprefix(self._canonical_module_paths[module_name] + "/"),
                 node_type="file",
-                function_count=fn_count,
+                function_count=int(f.properties.get("functions", 0)),
                 line_count=int(f.properties.get("lines", 0)),
-                layer=sub_layer,
+                layer=_classify_layer_from_paths([fp]),
+                properties={"path": fp, "parse_failed": bool(f.properties.get("parse_failed"))},
+            ))
+
+        for c in mod_classes:
+            file_id = self._class_to_file[c.id]
+            edges.append(DiagramEdge(
+                id=f"contains_{file_id}__{c.id}",
+                source=file_id, target=c.id, edge_type="contains",
             ))
 
         node_ids = {n.id for n in nodes}
@@ -769,7 +822,7 @@ class LayeredDiagramGenerator:
             ))
 
         for ext_mod, count in sorted(
-            external_counts.items(), key=lambda x: -x[1]
+            external_counts.items(), key=lambda item: (-item[1], item[0])
         )[:8]:
             ext_id = f"ext_{ext_mod}"
             nodes.append(DiagramNode(

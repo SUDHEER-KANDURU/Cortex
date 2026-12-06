@@ -44,8 +44,8 @@ def _enforce_secure_secrets(settings) -> None:  # type: ignore[type-arg]
     We refuse to boot with it unless ``allow_insecure_jwt_secret`` is True
     (the developer-convenience default for local work).
     """
-    if settings.jwt_secret == _INSECURE_JWT_SECRET:
-        if settings.allow_insecure_jwt_secret:
+    if settings.jwt_secret != settings.jwt_secret.strip() or len(settings.jwt_secret) < 32:
+        if settings.allow_insecure_jwt_secret and settings.jwt_secret == _INSECURE_JWT_SECRET:
             _startup_logger.warning(
                 "config_insecure_jwt_secret",
                 effect="Using the DEFAULT jwt_secret. Tokens can be forged. "
@@ -56,7 +56,7 @@ def _enforce_secure_secrets(settings) -> None:  # type: ignore[type-arg]
         else:
             raise InsecureConfigurationError(
                 "Refusing to start: jwt_secret is the built-in default "
-                "'change-me-in-production'. Set a strong JWT_SECRET in the "
+                "or shorter than 32 characters. Set a strong JWT_SECRET in the "
                 "environment. (For local development only, set "
                 "ALLOW_INSECURE_JWT_SECRET=true.)"
             )
@@ -94,6 +94,10 @@ def _warn_missing_secrets(settings) -> None:  # type: ignore[type-arg]
                    "Set INTERNAL_SECRET in backend/.env to enable them.",
         )
 
+    # One clear line about the mail configuration (never logs secrets).
+    from cortex.auth.infrastructure.email_service import log_mail_config
+    log_mail_config(settings)
+
 
 def _ensure_user_id_columns(connection) -> None:  # type: ignore[no-untyped-def]
     """Add the `user_id` column to `jobs` and `chat_sessions` on databases
@@ -118,6 +122,20 @@ def _ensure_user_id_columns(connection) -> None:  # type: ignore[no-untyped-def]
                 text(f"ALTER TABLE {table} ADD COLUMN user_id VARCHAR(36)")
             )
             _startup_logger.info("migration_added_user_id_column", table=table)
+
+    for table in ("users", "email_verification_tokens", "password_reset_tokens"):
+        if table not in existing_tables:
+            continue
+        columns = {col["name"] for col in inspector.get_columns(table)}
+        if table == "users":
+            if "token_version" not in columns:
+                connection.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
+            continue
+        if "attempts" not in columns:
+            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"))
+            connection.execute(text(f"DELETE FROM {table} WHERE length(token) != 64"))
+        if table == "password_reset_tokens" and "purpose" not in columns:
+            connection.execute(text("ALTER TABLE password_reset_tokens ADD COLUMN purpose VARCHAR(16) NOT NULL DEFAULT 'reset'"))
 
     # Additive migration for live job progress columns (P1-6) on pre-existing
     # databases. Safe to run on every startup — skips columns already present.
@@ -239,4 +257,5 @@ if __name__ == "__main__":
         port=settings.port,
         reload=settings.reload,
         log_level=settings.log_level.lower(),
+        proxy_headers=False,
     )

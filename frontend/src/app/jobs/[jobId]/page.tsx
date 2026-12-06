@@ -235,7 +235,11 @@ export default function JobDetailPage() {
                 <TabsContent value="graph">
                   {graphLoading && <InlineLoader stage="building_graph" message="Loading Knowledge Graph…" />}
                   {graphError && <p style={{ fontSize: 13, color: 'var(--danger)' }}>{graphError}</p>}
-                  {!graphLoading && <GraphCanvas nodes={nodes} edges={edges} />}
+                  <details>
+                    <summary>Explore file and symbol relationships</summary>
+                    {(!graphLoading && !graphError) && <GraphCanvas nodes={nodes} edges={edges} />}
+                  </details>
+                  <ArchitectureDiagramPanel jobId={job.id} />
                 </TabsContent>
               )}
 
