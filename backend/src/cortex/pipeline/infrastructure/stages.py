@@ -249,7 +249,9 @@ class GraphBuildStage(AbstractPipelineStage):
             builder = GraphBuilder(job_id=context.job.id, repo_url=context.repo_url)
             # CPU-bound graph construction — offload to a worker thread so the
             # event loop stays responsive and status polling isn't blocked.
-            graph_result = await asyncio.to_thread(builder.build, context.parsed_files)
+            graph_result = await asyncio.to_thread(
+                builder.build, context.parsed_files, len(context.skipped_files)
+            )
 
             context.graph_result = graph_result
             context.node_count = graph_result.node_count()

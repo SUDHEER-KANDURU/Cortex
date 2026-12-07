@@ -37,6 +37,15 @@ class Language(str, Enum):
 
 
 @dataclass
+class ParsedCall:
+    """One source call occurrence, retaining the receiver and call-site line."""
+
+    name: str
+    receiver: str | None
+    line: int
+
+
+@dataclass
 class ParsedFunction:
     """A function or method extracted from source code."""
     name: str
@@ -59,6 +68,10 @@ class ParsedFunction:
     calls: list[str] = field(default_factory=list)
     # First call-site line (1-based) for each name in ``calls``.
     call_sites: dict[str, int] = field(default_factory=dict)
+    # Per-occurrence evidence; `calls` and `call_sites` remain compatibility views.
+    call_references: list[ParsedCall] = field(default_factory=list)
+    # Local names assigned from a constructor call in this function.
+    local_instances: dict[str, str] = field(default_factory=dict)
     # Unique call targets dropped by the per-function parser cap (never silent).
     calls_dropped: int = 0
     # Whether this looks like a test function
@@ -583,6 +596,7 @@ class PythonASTParser(LanguageParser):
         max_depth     = 0
         calls_made: list[str] = []
         call_lines: dict[str, int] = {}
+        call_references: list[ParsedCall] = []
 
         def _walk_complexity(subtree: ast.AST, depth: int) -> None:
             nonlocal branch_count, call_count, max_depth
@@ -630,6 +644,16 @@ class PythonASTParser(LanguageParser):
                             recorded = call_name
                         calls_made.append(recorded)
                         call_lines.setdefault(recorded, getattr(child, "lineno", 0))
+                        receiver = (
+                            ast.unparse(child.func.value)
+                            if isinstance(child.func, ast.Attribute)
+                            else None
+                        )
+                        call_references.append(ParsedCall(
+                            name=recorded,
+                            receiver=receiver,
+                            line=getattr(child, "lineno", 0),
+                        ))
                     except Exception:
                         pass
                     _walk_complexity(child, depth)
@@ -643,6 +667,23 @@ class PythonASTParser(LanguageParser):
         all_unique_calls = list(dict.fromkeys(calls_made))
         unique_calls = all_unique_calls[:20]  # cap at 20
         calls_dropped = max(0, len(all_unique_calls) - len(unique_calls))
+
+        local_instances: dict[str, str] = {}
+
+        def collect_local_instances(scope: ast.AST) -> None:
+            for child in ast.iter_child_nodes(scope):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    continue
+                if isinstance(child, (ast.Assign, ast.AnnAssign)):
+                    value = child.value
+                    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                        targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                        for assigned in targets:
+                            if isinstance(assigned, ast.Name):
+                                local_instances[assigned.id] = value.func.id
+                collect_local_instances(child)
+
+        collect_local_instances(ast.Module(body=node.body, type_ignores=[]))
 
         fn = ParsedFunction(
             name=node.name,
@@ -662,6 +703,8 @@ class PythonASTParser(LanguageParser):
             call_count=call_count,
             calls=unique_calls,
             call_sites={c: call_lines[c] for c in unique_calls if call_lines.get(c)},
+            call_references=[r for r in call_references if r.name in unique_calls],
+            local_instances=local_instances,
             calls_dropped=calls_dropped,
             is_test=is_test,
             is_endpoint=is_endpoint,

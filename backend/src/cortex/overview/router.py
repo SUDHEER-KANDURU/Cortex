@@ -562,6 +562,17 @@ class BlastRadiusNodeResponse(BaseModel):
     file_path: str
     distance: int
     relationship: str
+    source_file: str = ""
+    source_line: int | None = None
+
+
+class PossibleDependentResponse(BaseModel):
+    source_node_id: str
+    source_label: str
+    source_file: str
+    source_line: int | None
+    target_name: str
+    candidates: list[str]
 
 
 class BlastRadiusResponse(BaseModel):
@@ -578,6 +589,13 @@ class BlastRadiusResponse(BaseModel):
     risk_score: int
     risk_factors: list[str]
     impact_paths: list[list[str]]
+    possible_additional_dependents: list[PossibleDependentResponse] = []
+    max_depth: int
+    shown_dependents: int
+    total_dependents: int
+    omitted_by_depth: int
+    omitted_by_cap: int
+    dependents_cap: int
 
 
 @router.get(
@@ -599,9 +617,10 @@ async def get_blast_radius(job_id: str, node_id: str) -> BlastRadiusResponse:
 
     all_nodes = await graph_repository.get_nodes_by_job(job_id)
     all_edges = await graph_repository.get_edges_by_job(job_id)
+    references = await graph_repository.get_references_by_job(job_id, limit=1000)
 
     analyzer = BlastRadiusAnalyzer()
-    result = analyzer.analyze(node, all_nodes, all_edges)
+    result = analyzer.analyze(node, all_nodes, all_edges, references=references)
 
     return BlastRadiusResponse(
         target_id=result.target_id,
@@ -612,6 +631,7 @@ async def get_blast_radius(job_id: str, node_id: str) -> BlastRadiusResponse:
             BlastRadiusNodeResponse(
                 id=d.id, label=d.label, node_type=d.node_type,
                 file_path=d.file_path, distance=d.distance, relationship=d.relationship,
+                source_file=d.source_file, source_line=d.source_line,
             )
             for d in result.direct_dependents
         ],
@@ -619,6 +639,7 @@ async def get_blast_radius(job_id: str, node_id: str) -> BlastRadiusResponse:
             BlastRadiusNodeResponse(
                 id=d.id, label=d.label, node_type=d.node_type,
                 file_path=d.file_path, distance=d.distance, relationship=d.relationship,
+                source_file=d.source_file, source_line=d.source_line,
             )
             for d in result.transitive_dependents
         ],
@@ -627,6 +648,7 @@ async def get_blast_radius(job_id: str, node_id: str) -> BlastRadiusResponse:
             BlastRadiusNodeResponse(
                 id=t.id, label=t.label, node_type=t.node_type,
                 file_path=t.file_path, distance=t.distance, relationship=t.relationship,
+                source_file=t.source_file, source_line=t.source_line,
             )
             for t in result.affected_tests
         ],
@@ -634,6 +656,23 @@ async def get_blast_radius(job_id: str, node_id: str) -> BlastRadiusResponse:
         risk_score=result.risk_score,
         risk_factors=result.risk_factors,
         impact_paths=result.impact_paths,
+        possible_additional_dependents=[
+            PossibleDependentResponse(
+                source_node_id=item.source_node_id,
+                source_label=item.source_label,
+                source_file=item.source_file,
+                source_line=item.source_line,
+                target_name=item.target_name,
+                candidates=item.candidates,
+            )
+            for item in result.possible_additional_dependents
+        ],
+        max_depth=result.max_depth,
+        shown_dependents=result.shown_dependents,
+        total_dependents=result.total_dependents,
+        omitted_by_depth=result.omitted_by_depth,
+        omitted_by_cap=result.omitted_by_cap,
+        dependents_cap=result.dependents_cap,
     )
 
 

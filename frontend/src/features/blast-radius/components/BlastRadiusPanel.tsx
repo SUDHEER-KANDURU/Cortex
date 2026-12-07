@@ -186,6 +186,13 @@ export default function BlastRadiusPanel({ jobId, nodes }: BlastRadiusPanelProps
           </div>
 
           {/* Impact Summary */}
+          {(result.omitted_by_depth > 0 || result.omitted_by_cap > 0) && (
+            <div role="status" style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.25)', color: 'var(--text)', fontSize: 11 }}>
+              Showing {result.shown_dependents} of {result.total_dependents} confirmed dependents
+              {result.omitted_by_depth > 0 ? `; ${result.omitted_by_depth} beyond depth ${result.max_depth}` : ''}
+              {result.omitted_by_cap > 0 ? `; ${result.omitted_by_cap} omitted by the ${result.dependents_cap} item cap` : ''}.
+            </div>
+          )}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(88px, 1fr))', gap: 8 }}>
             <ImpactStat label="Direct" value={result.direct_dependents.length} />
             <ImpactStat label="Transitive" value={result.transitive_dependents.length} />
@@ -259,6 +266,18 @@ export default function BlastRadiusPanel({ jobId, nodes }: BlastRadiusPanelProps
           {result.affected_tests.length > 0 && (
             <DependentList title="Tests to Verify" nodes={result.affected_tests} />
           )}
+          {result.possible_additional_dependents.length > 0 && (
+            <div style={{ padding: '10px 14px', borderRadius: 10, background: 'rgba(234,179,8,0.06)', border: '1px solid rgba(234,179,8,0.2)' }}>
+              <p style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', color: '#eab308', margin: '0 0 6px' }}>
+                Possible additional dependents (unresolved) ({result.possible_additional_dependents.length})
+              </p>
+              {result.possible_additional_dependents.map((item) => (
+                <p key={`${item.source_node_id}:${item.source_line}:${item.target_name}`} style={{ fontSize: 11, color: 'var(--text)', margin: '5px 0' }}>
+                  {item.source_label} at {item.source_file}{item.source_line ? `:${item.source_line}` : ''} may call {item.target_name}; candidates: {item.candidates.join(', ')}
+                </p>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -313,7 +332,7 @@ function DependentList({ title, nodes }: { title: string; nodes: BlastRadiusNode
             </span>
             {node.file_path && (
               <span style={{ fontSize: 9, color: 'var(--text-muted)', marginLeft: 'auto' }}>
-                {node.file_path.split('/').pop()}
+                {node.file_path}{node.source_line ? `:${node.source_line}` : ''}
               </span>
             )}
           </div>

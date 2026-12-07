@@ -30,6 +30,10 @@ export function formatReferenceSplit(m: ReferenceMetrics | null | undefined): Re
   if (m.references_not_analyzed_cap > 0) {
     parts.push(`Not analyzed (cap) ${m.references_not_analyzed_cap.toLocaleString()}`);
   }
+  const coverageGaps = m.coverage_gaps ?? 0;
+  if (coverageGaps > 0) {
+    parts.push(`Warning: ${coverageGaps.toLocaleString()} coverage gaps may hide internal targets`);
+  }
   return { headline, parts };
 }
 
@@ -38,4 +42,5 @@ export const REFERENCE_SPLIT_EXPLANATION =
   'External: standard library, third-party or builtin references (not counted in the internal rate). ' +
   'Unresolved: looks internal but no target was found. ' +
   'Ambiguous: several internal candidates, none chosen. ' +
-  'Not analyzed (cap): skipped by a per-function limit.';
+  'Not analyzed (cap): skipped by a per-function limit. ' +
+  'Coverage gaps can cause otherwise external-looking calls to be classified as possibly missing internal definitions.';

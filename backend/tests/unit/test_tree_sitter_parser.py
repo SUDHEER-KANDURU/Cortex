@@ -361,3 +361,20 @@ def test_output_is_deterministic() -> None:
     b = p.parse(GO_SRC, "main.go")
     assert [c.name for c in a.classes] == [c.name for c in b.classes]
     assert [f.name for f in a.all_functions()] == [f.name for f in b.all_functions()]
+
+
+def test_tree_sitter_preserves_call_receivers_and_lines() -> None:
+    source = """class Service {
+  save() {}
+  run() {
+    this.save();
+    client.save();
+    factory().save();
+  }
+}
+"""
+    fn = _find_fn(_parser_for(Language.JAVASCRIPT).parse(source, "service.js"), "run")
+    saves = [c for c in fn.call_references if c.name == "save"]
+    assert [(c.receiver, c.line) for c in saves] == [
+        ("this", 4), ("client", 5), ("factory()", 6),
+    ]

@@ -48,6 +48,7 @@ class LearningPathResult:
     estimated_hours: float = 0.0
     entry_points: list[str] = field(default_factory=list)
     steps: list[LearningStep] = field(default_factory=list)
+    not_enough_structure: bool = False
 
 
 class LearningPathGenerator:
@@ -67,50 +68,50 @@ class LearningPathGenerator:
         return self._render_markdown(result)
 
     def analyze(self, graph: GraphBuildResult, repo_name: str) -> LearningPathResult:
-        """Compute the full learning path analysis."""
+        """Order real repository files using internal import relationships."""
         result = LearningPathResult(repo_name=repo_name)
-
         files = graph.nodes_by_type(NodeType.FILE)
-        modules = graph.nodes_by_type(NodeType.MODULE)
-        all_classes = [n for n in graph.nodes if n.node_type in (
-            NodeType.CLASS, NodeType.INTERFACE, NodeType.ENUM
-        )]
+        files_by_id = {node.id: node for node in files}
+        dependencies: dict[str, set[str]] = {node_id: set() for node_id in files_by_id}
+        dependents: dict[str, set[str]] = {node_id: set() for node_id in files_by_id}
+        for edge in graph.edges:
+            if edge.relationship == RelationshipType.IMPORTS and edge.source_id in files_by_id and edge.target_id in files_by_id:
+                dependencies[edge.source_id].add(edge.target_id)
+                dependents[edge.target_id].add(edge.source_id)
 
-        if not files:
+        if len(files) < 2 or not any(dependencies.values()):
+            result.not_enough_structure = True
             return result
 
-        # Build import graph (file → file edges)
-        imports_from, imported_by = self._build_import_graph(graph)
-
-        # Compute importance score (in-degree = how many files import this)
-        importance: dict[str, int] = {}
-        for file_node in files:
-            importance[file_node.id] = len(imported_by.get(file_node.id, []))
-
-        # Identify entry points
-        entry_points = self._find_entry_points(files, imports_from, imported_by)
-        result.entry_points = [
-            str(ep.properties.get("path", ep.label)) for ep in entry_points
-        ]
-
-        # Group files by module for learning coherence
-        module_files = self._group_files_by_module(graph, files, modules)
-
-        # Compute difficulty per module
-        module_difficulty = self._compute_module_difficulty(module_files, graph)
-
-        # Build learning levels
-        steps = self._build_learning_levels(
-            graph, files, modules, module_files, module_difficulty,
-            imports_from, imported_by, importance, entry_points, all_classes
+        paths = {node_id: str(node.properties.get("path", node.label)) for node_id, node in files_by_id.items()}
+        entry_points = self._find_entry_points(
+            files,
+            {key: sorted(value) for key, value in dependencies.items()},
+            {key: sorted(value) for key, value in dependents.items()},
         )
-
-        result.steps = steps
-        result.total_steps = len(steps)
-        result.estimated_hours = self._estimate_hours(steps)
-
+        entry_ids = {node.id for node in entry_points}
+        result.entry_points = [paths[node.id] for node in sorted(entry_points, key=lambda item: paths[item.id])]
+        ordered = sorted(
+            (node_id for node_id in files_by_id if node_id not in entry_ids),
+            key=lambda node_id: (len(dependencies[node_id]), -len(dependents[node_id]), paths[node_id]),
+        )
+        ordered.extend(node.id for node in sorted(entry_points, key=lambda item: paths[item.id]))
+        for level, node_id in enumerate(ordered, start=1):
+            node = files_by_id[node_id]
+            path = paths[node_id]
+            result.steps.append(LearningStep(
+                level=level,
+                title=path,
+                description="Repository file selected from the internal dependency graph.",
+                files=[path],
+                symbols=[node.label],
+                reason=f"{len(dependencies[node_id])} internal dependencies; {len(dependents[node_id])} internal dependents.",
+                dependencies_count=len(dependencies[node_id]),
+                dependents_count=len(dependents[node_id]),
+            ))
+        result.total_steps = len(result.steps)
+        result.estimated_hours = round(len(result.steps) * 0.25, 1)
         return result
-
     def _build_import_graph(
         self, graph: GraphBuildResult
     ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -439,6 +440,9 @@ class LearningPathGenerator:
 
         lines.append(f"# Learning Path — {result.repo_name}")
         lines.append("")
+        if result.not_enough_structure:
+            lines.append("Not enough structure detected to produce a dependency-ordered learning path.")
+            return "\n".join(lines)
         lines.append(
             "> **What is this?** This is your personalized roadmap to understanding "
             "this codebase. Instead of randomly opening files, follow this guided path "
@@ -514,3 +518,4 @@ class LearningPathGenerator:
         )
 
         return "\n".join(lines)
+

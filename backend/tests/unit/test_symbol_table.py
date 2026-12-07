@@ -2,6 +2,7 @@
 
 from cortex.graph.domain.entities import NodeType, RelationshipType
 from cortex.pipeline.infrastructure.ast_parser import (
+    ASTParser,
     Language,
     ParsedClass,
     ParsedFile,
@@ -95,6 +96,96 @@ def test_resolve_prefers_same_class_self_method() -> None:
     assert target is not None
     assert target.file == "a.py"
     assert target.qualified_name == "Repo.save"
+
+
+def test_receiver_resolves_self_and_cls_to_own_class_method() -> None:
+    files = [_file("a.py", classes=[
+        _cls("Repo", "a.py", methods=[_fn("save", "a.py", parent_class="Repo")]),
+        _cls("Other", "a.py", methods=[_fn("save", "a.py", parent_class="Other")]),
+    ])]
+    table = SymbolTable.from_parsed_files(files)
+    outcome = table.resolve_detailed("save", "a.py", parent_class="Repo", receiver="self")
+    assert outcome.target is not None and outcome.target.qualified_name == "Repo.save"
+    assert outcome.reason == "receiver_same_class" and outcome.confidence == 1.0
+
+
+def test_imported_module_alias_is_scoped_to_that_module():
+    files = [
+        _file("pkg/mod.py", functions=[_fn("save", "pkg/mod.py")]),
+        _file("pkg/other.py", functions=[_fn("save", "pkg/other.py")]),
+        _file("pkg/use.py", imports=[ParsedImport("pkg.mod", alias="alias")]),
+    ]
+    table = SymbolTable.from_parsed_files(files)
+    outcome = table.resolve_detailed("save", "pkg/use.py", receiver="alias")
+    assert outcome.target is not None and outcome.target.file == "pkg/mod.py"
+    assert outcome.reason == "receiver_imported_module"
+
+
+def test_local_instance_receiver_resolves_class_method():
+    files = [
+        _file("a.py", classes=[_cls("Alpha", "a.py", methods=[
+            _fn("save", "a.py", parent_class="Alpha")
+        ])]),
+        _file("b.py", classes=[_cls("Beta", "b.py", methods=[
+            _fn("save", "b.py", parent_class="Beta")
+        ])]),
+        _file("caller.py"),
+    ]
+    outcome = SymbolTable.from_parsed_files(files).resolve_detailed(
+        "save", "caller.py", receiver="item", local_instances={"item": "Alpha"}
+    )
+    assert outcome.target is not None and outcome.target.qualified_name == "Alpha.save"
+    assert outcome.reason == "receiver_local_instance"
+
+
+def test_unknown_and_chained_receivers_keep_duplicate_methods_ambiguous():
+    files = [
+        _file("a.py", classes=[_cls("Alpha", "a.py", methods=[
+            _fn("save", "a.py", parent_class="Alpha")
+        ])]),
+        _file("b.py", classes=[_cls("Beta", "b.py", methods=[
+            _fn("save", "b.py", parent_class="Beta")
+        ])]),
+        _file("caller.py"),
+    ]
+    table = SymbolTable.from_parsed_files(files)
+    assert table.resolve_detailed("save", "caller.py", receiver="unknown").reason == "multiple_candidates"
+    chained = table.resolve_detailed("save", "caller.py", receiver="factory()")
+    assert chained.target is None and chained.reason == "multiple_candidates"
+    assert len(chained.candidates) == 2
+
+
+def test_ast_parser_keeps_receiver_and_call_line_per_occurrence():
+    parsed = ASTParser().parse(
+        "class Store:\n    def save(self): pass\n"
+        "    def run(self):\n        first = Store()\n"
+        "        first.save()\n        unknown.save()\n        make().save()\n",
+        "store.py",
+    )
+    run = next(fn for fn in parsed.all_functions() if fn.name == "run")
+    details = [(c.name, c.receiver) for c in run.call_references]
+    assert ("save", "first") in details
+    assert ("save", "unknown") in details
+    assert ("save", "make()") in details
+    assert run.local_instances["first"] == "Store"
+    assert all(c.line > 0 for c in run.call_references)
+
+
+def test_graph_builder_qualifies_instance_receiver_and_warns_about_gaps():
+    parsed = ASTParser().parse(
+        "class Store:\n    def save(self): pass\n"
+        "    def run(self):\n        item = Store()\n        item.save()\n"
+        "        mystery.missing()\n",
+        "store.py",
+    )
+    result = GraphBuilder("job-receiver", "https://github.com/x/fixture").build(
+        [parsed], skipped_files=2
+    )
+    call_edges = [e for e in result.edges if e.relationship is RelationshipType.CALLS]
+    assert any(e.properties.get("resolution_reason") == "receiver_local_instance" for e in call_edges)
+    unresolved = next(r for r in result.references if r.target_name == "missing")
+    assert unresolved.reason == "no_internal_definition_with_coverage_gaps"
+    assert result.reference_metrics().coverage_gaps == 2
 
 
 def test_resolve_same_file_definition_wins() -> None:

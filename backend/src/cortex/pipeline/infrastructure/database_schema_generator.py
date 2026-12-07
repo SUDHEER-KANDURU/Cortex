@@ -113,11 +113,6 @@ class DatabaseSchemaGenerator:
                     confidence=confidence,
                 )
 
-                # Try to detect __tablename__
-                for attr in cls.attributes:
-                    if attr == "__tablename__":
-                        entity.table_name = cls.name.lower() + "s"  # Best guess
-
                 entities.append(entity)
 
         return entities
@@ -158,7 +153,10 @@ class DatabaseSchemaGenerator:
                 continue
 
             field_type, is_pk, is_fk, is_nullable, references = self._classify_field(attr_name)
-            confidence = "detected"  # We found it in the AST
+            # The attribute name exists in the AST; its type and database role
+            # are inferred from naming because ParsedClass does not retain
+            # annotation values or ORM constructor arguments.
+            confidence = "inferred"
 
             fields.append(SchemaField(
                 name=attr_name,
@@ -170,60 +168,17 @@ class DatabaseSchemaGenerator:
                 references=references,
             ))
 
-        # If no attributes extracted, add inferred defaults for known model pattern
-        if not fields and any(b in self.MODEL_BASE_CLASSES for b in cls.base_classes):
-            fields = [
-                SchemaField(name="id", field_type="String/UUID", confidence="inferred", is_primary_key=True, is_nullable=False),
-                SchemaField(name="created_at", field_type="DateTime", confidence="inferred", is_nullable=False),
-                SchemaField(name="updated_at", field_type="DateTime", confidence="inferred", is_nullable=True),
-            ]
-
         return fields[:20]  # Cap
 
     def _classify_field(self, name: str) -> tuple[str, bool, bool, bool, str]:
-        """Classify a field based on its name.
+        """Return unknown schema properties when AST lacks annotation values.
 
-        Returns: (type, is_pk, is_fk, is_nullable, fk_references)
+        The current parser records attribute names, not annotation types,
+        nullability, primary-key declarations, or ORM relationship arguments.
+        Inferring those facts from names alone created unsupported schema claims.
         """
-        name_lower = name.lower()
-
-        # Primary key
-        if name_lower == "id":
-            return "String/UUID", True, False, False, ""
-
-        # Foreign key
-        if name_lower.endswith("_id"):
-            ref_entity = name_lower[:-3].title().replace("_", "")
-            return "FK", False, True, False, ref_entity
-
-        # Timestamps
-        if name_lower.endswith("_at") or name_lower in ("created", "modified", "timestamp"):
-            return "DateTime", False, False, name_lower != "created_at", ""
-
-        # Booleans
-        if name_lower.startswith(("is_", "has_", "can_", "should_")):
-            return "Boolean", False, False, False, ""
-
-        # Numerics
-        if any(kw in name_lower for kw in ("count", "num", "amount", "price", "score", "total")):
-            return "Integer", False, False, True, ""
-
-        # Text/strings
-        if any(kw in name_lower for kw in ("description", "body", "content", "text", "message")):
-            return "Text", False, False, True, ""
-
-        if any(kw in name_lower for kw in ("name", "title", "label", "email", "url", "path")):
-            return "String", False, False, False, ""
-
-        # Status/enum
-        if any(kw in name_lower for kw in ("status", "type", "role", "category", "kind")):
-            return "Enum/String", False, False, False, ""
-
-        # JSON
-        if any(kw in name_lower for kw in ("options", "metadata", "properties", "config", "data")):
-            return "JSON", False, False, True, ""
-
-        return "String", False, False, True, ""
+        del name
+        return "Unknown", False, False, True, ""
 
     def _detect_relationships(self, entities: list[SchemaEntity]) -> list[SchemaRelationship]:
         """Detect relationships between entities from FK fields."""

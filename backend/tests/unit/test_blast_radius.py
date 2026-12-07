@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import pytest
 from cortex.graph.domain.entities import GraphEdge, GraphNode, NodeType, RelationshipType
 from cortex.overview.blast_radius import BlastRadiusAnalyzer
+from cortex.graph.domain.references import GraphReference, ReferenceKind, Resolution
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -134,13 +135,20 @@ class TestAffectedModules:
     def test_identifies_affected_modules(self, analyzer: BlastRadiusAnalyzer):
         """Should identify which modules are impacted by the change."""
         target = _node("fn", "validate", NodeType.FUNCTION, {"file": "auth/validators.py"})
+        auth_module = _node("mod-auth", "auth", NodeType.MODULE, {})
+        users_module = _node("mod-users", "users", NodeType.MODULE, {})
+        payments_module = _node("mod-payments", "payments", NodeType.MODULE, {})
         nodes = [
+            auth_module, users_module, payments_module,
             target,
             _node("dep1", "login", NodeType.FUNCTION, {"file": "auth/login.py"}),
             _node("dep2", "register", NodeType.FUNCTION, {"file": "users/register.py"}),
             _node("dep3", "check", NodeType.FUNCTION, {"file": "payments/check.py"}),
         ]
         edges = [
+            _edge("mod-auth", "dep1", RelationshipType.CONTAINS),
+            _edge("mod-users", "dep2", RelationshipType.CONTAINS),
+            _edge("mod-payments", "dep3", RelationshipType.CONTAINS),
             _edge("dep1", "fn", RelationshipType.CALLS),
             _edge("dep2", "fn", RelationshipType.CALLS),
             _edge("dep3", "fn", RelationshipType.CALLS),
@@ -265,3 +273,47 @@ class TestEdgeCases:
 
         all_dep_ids = {d.id for d in result.direct_dependents + result.transitive_dependents}
         assert "t" not in all_dep_ids
+
+
+def test_blast_radius_cites_edge_source_and_discloses_depth_cap(analyzer: BlastRadiusAnalyzer):
+    target = _node("target", "target", NodeType.FUNCTION, {"file": "pkg/core.py"})
+    a = _node("a", "a", NodeType.FUNCTION, {"file": "pkg/a.py"})
+    b = _node("b", "b", NodeType.FUNCTION, {"file": "pkg/b.py"})
+    c = _node("c", "c", NodeType.FUNCTION, {"file": "pkg/c.py"})
+    edges = [
+        GraphEdge("a-target", "a", "target", RelationshipType.CALLS, _JOB,
+                  {"source_file": "pkg/a.py", "source_line": 12}, _NOW),
+        GraphEdge("b-a", "b", "a", RelationshipType.CALLS, _JOB,
+                  {"source_file": "pkg/b.py", "source_line": 24}, _NOW),
+        GraphEdge("c-b", "c", "b", RelationshipType.CALLS, _JOB,
+                  {"source_file": "pkg/c.py", "source_line": 36}, _NOW),
+    ]
+    result = analyzer.analyze(target, [target, a, b, c], edges, max_depth=1)
+    assert [(n.label, n.source_file, n.source_line) for n in result.direct_dependents] == [
+        ("a", "pkg/a.py", 12)
+    ]
+    assert result.total_dependents == 3
+    assert result.shown_dependents == 1
+    assert result.omitted_by_depth == 2
+    assert not any("No tests" in factor for factor in result.risk_factors)
+
+
+def test_ambiguous_reference_is_possible_not_confirmed(analyzer: BlastRadiusAnalyzer):
+    target = _node("target", "save", NodeType.METHOD, {"file": "pkg/model.py"})
+    source = _node("source", "update", NodeType.FUNCTION, {"file": "pkg/service.py"})
+    reference = GraphReference(
+        "ref-1", _JOB, "source", "pkg/service.py", 19, ReferenceKind.CALL,
+        "save", Resolution.AMBIGUOUS, "multiple_candidates",
+        ("pkg/model.py::Model.save", "pkg/other.py::Other.save"),
+    )
+    unrelated_same_file = GraphReference(
+        "ref-2", _JOB, "source", "pkg/service.py", 20, ReferenceKind.CALL,
+        "delete", Resolution.AMBIGUOUS, "multiple_candidates",
+        ("pkg/model.py::Model.delete", "pkg/other.py::Other.delete"),
+    )
+    result = analyzer.analyze(
+        target, [target, source], [], references=[reference, unrelated_same_file]
+    )
+    assert result.direct_dependents == []
+    assert len(result.possible_additional_dependents) == 1
+    assert result.possible_additional_dependents[0].source_line == 19

@@ -118,6 +118,7 @@ async def get_reference_metrics(job_id: str) -> ReferenceMetricsResponse:
         internal_total=int(props.get("ref_internal_total", 0)),
         external_references=int(props.get("ref_external_references", 0)),
         references_not_analyzed_cap=int(props.get("ref_references_not_analyzed_cap", 0)),
+        coverage_gaps=int(props.get("ref_coverage_gaps", 0)),
         internal_resolution_rate=float(rate) if rate is not None else None,
     )
 

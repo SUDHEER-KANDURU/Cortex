@@ -23,6 +23,7 @@ class ReferenceMetrics:
     external: int = 0
     #: References skipped because a per-function or parser cap was hit.
     not_analyzed_cap: int = 0
+    coverage_gaps: int = 0
 
     @property
     def internal_total(self) -> int:
@@ -44,6 +45,7 @@ class ReferenceMetrics:
             "internal_total": self.internal_total,
             "external_references": self.external,
             "references_not_analyzed_cap": self.not_analyzed_cap,
+            "coverage_gaps": self.coverage_gaps,
             "internal_resolution_rate": None if rate is None else round(rate, 4),
         }
 
@@ -52,6 +54,7 @@ def compute_reference_metrics(
     resolved_internal: int,
     references: Iterable[GraphReference],
     not_analyzed_cap: int = 0,
+    coverage_gaps: int = 0,
 ) -> ReferenceMetrics:
     """Combine resolved-internal edge references with non-edge references.
 
@@ -73,4 +76,5 @@ def compute_reference_metrics(
         internal_unresolved=unresolved,
         external=external,
         not_analyzed_cap=max(0, int(not_analyzed_cap)),
+        coverage_gaps=max(0, int(coverage_gaps)),
     )

@@ -27,6 +27,7 @@ from cortex.graph.domain.references import (
     make_reference_id,
 )
 from cortex.pipeline.infrastructure.ast_parser import (
+    ParsedCall,
     ParsedClass,
     ParsedFile,
     ParsedFunction,
@@ -66,13 +67,16 @@ class GraphBuildResult:
     resolved_without_edge: int = 0
     # References skipped by a per-function or parser cap (never silent).
     not_analyzed_cap: int = 0
+    coverage_gaps: int = 0
 
     def reference_metrics(self) -> ReferenceMetrics:
         resolved = self.resolved_without_edge
         for edge in self.edges:
             if edge.relationship in _REFERENCE_EDGES and edge.properties.get("resolution") == "resolved":
                 resolved += int(edge.properties.get("reference_count", 1) or 1)
-        return compute_reference_metrics(resolved, self.references, self.not_analyzed_cap)
+        return compute_reference_metrics(
+            resolved, self.references, self.not_analyzed_cap, self.coverage_gaps
+        )
 
     def node_count(self) -> int:
         return len(self.nodes)
@@ -134,7 +138,9 @@ class GraphBuilder:
         # resolver to resolve aliased imports (Req 3.3). Empty by default.
         self._path_aliases: dict[str, str] = dict(path_aliases or {})
 
-    def build(self, parsed_files: list[ParsedFile]) -> GraphBuildResult:
+    def build(
+        self, parsed_files: list[ParsedFile], skipped_files: int = 0
+    ) -> GraphBuildResult:
         """Build the complete knowledge graph from parsed files.
 
         Returns a GraphBuildResult with all nodes and edges.
@@ -143,6 +149,7 @@ class GraphBuilder:
         result = GraphBuildResult(
             job_id=self._job_id,
             repo_url=self._repo_url,
+            coverage_gaps=max(0, skipped_files) + sum(pf.has_errors() for pf in parsed_files),
         )
 
         if not parsed_files:
@@ -477,13 +484,20 @@ class GraphBuilder:
                 call_sites = getattr(fn, "call_sites", {}) or {}
                 result.not_analyzed_cap += int(getattr(fn, "calls_dropped", 0) or 0)
 
-                for index, raw_call in enumerate(fn.calls):
-                    line = call_sites.get(raw_call) or None
+                occurrences = getattr(fn, "call_references", None) or [
+                    ParsedCall(raw_call, None, call_sites.get(raw_call, 0))
+                    for raw_call in fn.calls
+                ]
+                for index, occurrence in enumerate(occurrences):
+                    raw_call = occurrence.name
+                    line = occurrence.line or call_sites.get(raw_call) or None
                     outcome = symbol_table.resolve_detailed(
                         raw_call,
                         from_file=file_path,
                         imports=imports_by_file.get(file_path, set()),
                         parent_class=parent_class,
+                        receiver=occurrence.receiver,
+                        local_instances=getattr(fn, "local_instances", {}),
                     )
                     resolved = outcome.target
                     target = None
@@ -501,16 +515,21 @@ class GraphBuilder:
                     if resolved is None or target is None:
                         unresolved += 1
                         short = raw_call.split(".")[-1]
+                        receiver_root = (occurrence.receiver or "").split(".", 1)[0].split("(", 1)[0]
                         if resolved is not None:
                             resolution, why, cands = Resolution.UNRESOLVED, "target_node_missing", ()
-                        elif raw_call in file_externals or short in file_externals:
+                        elif raw_call in file_externals or short in file_externals or receiver_root in file_externals:
                             resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "imported_external", ()
                         elif outcome.candidates:
                             resolution, why, cands = Resolution.AMBIGUOUS, outcome.reason, outcome.candidates
                         elif is_python and short in _PY_BUILTINS:
                             resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "builtin", ()
                         else:
-                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "no_internal_definition", ()
+                            reason = (
+                                "no_internal_definition_with_coverage_gaps"
+                                if result.coverage_gaps else "no_internal_definition"
+                            )
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, reason, ()
                         result.references.append(self._make_reference(
                             source=source_node,
                             source_file=file_path,
@@ -534,7 +553,7 @@ class GraphBuilder:
                         continue
                     if len(call_edges) >= max_call_edges_per_fn:
                         # Cap reached: count everything not analyzed, never drop silently.
-                        result.not_analyzed_cap += len(fn.calls) - index
+                        result.not_analyzed_cap += len(occurrences) - index
                         break
                     edge = self._create_edge(
                         source=source_node,

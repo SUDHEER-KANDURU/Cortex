@@ -6,6 +6,7 @@ import CoverageConfidence from './CoverageConfidence';
 const metrics = {
   available: true, internal_resolved: 412, internal_ambiguous: 12, internal_unresolved: 50,
   internal_total: 474, external_references: 133, references_not_analyzed_cap: 0,
+  coverage_gaps: 0,
   internal_resolution_rate: 412 / 474,
 };
 
@@ -33,6 +34,18 @@ describe('CoverageConfidence reference split', () => {
       />,
     );
     expect(screen.getByTestId('reference-internal')).toHaveTextContent('Internal n/a');
+  });
+
+  it('warns when parse or fetch gaps may hide internal targets', () => {
+    render(
+      <CoverageConfidence
+        confidence={0.8}
+        referenceMetrics={{ ...metrics, coverage_gaps: 3 }}
+      />,
+    );
+    expect(screen.getByTestId('coverage-reference-split')).toHaveTextContent(
+      'Warning: 3 coverage gaps may hide internal targets',
+    );
   });
 
   it('keeps the legacy line when no split is available', () => {

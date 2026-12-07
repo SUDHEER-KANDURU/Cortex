@@ -56,7 +56,13 @@ def _module_key(path: str) -> str:
         return ""
     last = parts[-1]
     stem = last.rsplit(".", 1)[0] if "." in last else last
-    if stem in ("__init__", "index", "mod"):
+    extension = "." + last.rsplit(".", 1)[-1].lower() if "." in last else ""
+    initializer = (
+        stem == "__init__" and extension in {".py", ".pyi"}
+        or stem == "index" and extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+        or stem == "mod" and extension == ".rs"
+    )
+    if initializer:
         parts = parts[:-1]
     else:
         parts = parts[:-1] + [stem]
@@ -67,7 +73,12 @@ def _is_package_initializer(path: str) -> bool:
     """Return True when a path is a package entry file (re-export surface)."""
     base = _normalize_path(path).rsplit("/", 1)[-1]
     stem = base.rsplit(".", 1)[0] if "." in base else base
-    return stem in ("__init__", "index", "mod")
+    extension = "." + base.rsplit(".", 1)[-1].lower() if "." in base else ""
+    return (
+        stem == "__init__" and extension in {".py", ".pyi"}
+        or stem == "index" and extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+        or stem == "mod" and extension == ".rs"
+    )
 
 
 @dataclass
@@ -263,17 +274,19 @@ class SymbolTable:
         from_file: str,
         imports: set[str] | None = None,
         parent_class: str = "",
+        receiver: str | None = None,
+        local_instances: dict[str, str] | None = None,
     ) -> ResolutionOutcome:
         """Resolve a call reference and say WHY, with a deterministic confidence.
 
         Resolution uses the strongest available context first and only commits
         to a repo-wide match when it is unique:
 
-          1. ``self.<method>`` -> a method of the same class        (1.00)
-          2. a definition in the same file                          (0.95)
-          3. an exact qualified-name match (``Class.method``)       (0.95 / 0.85)
-          4. an imported symbol with exactly one definition         (0.90)
-          5. a repo-wide unique definition (name-only heuristic)    (0.70)
+          1. ``self``/``cls``/``this`` -> same-class method          (1.00)
+          2. imported module alias -> symbol in that module          (0.95)
+          3. local ``x = ClassName()`` receiver -> class method      (0.95)
+          4. a definition in the same file / qualified match         (0.95)
+          5. imported or repo-unique name match                      (0.90 / 0.70)
 
         When none applies and several internal definitions in different files
         share the name, the outcome is ``multiple_candidates`` with the sorted
@@ -287,11 +300,47 @@ class SymbolTable:
         parts = call.split(".")
         simple = parts[-1]
         prefix = parts[0] if len(parts) > 1 else ""
+        recv = (receiver or (prefix if prefix in {"self", "cls", "this"} else "")).strip()
 
-        if prefix == "self" and parent_class:
+        if recv in {"self", "cls", "this"} and parent_class:
             hit = self._by_class_method.get((parent_class, simple))
             if hit is not None:
-                return ResolutionOutcome(self._target(hit), "same_class_method", 1.0)
+                return ResolutionOutcome(self._target(hit), "receiver_same_class", 1.0)
+
+        aliases = self._import_aliases.get(from_file, {})
+        if recv in aliases:
+            module = self._apply_path_alias(aliases[recv]).strip(".")
+            module_files = set(self._package_files_by_suffix(module))
+            module_file = self._module_to_file.get(module)
+            if module_file is not None:
+                module_files.add(module_file)
+            if module_files:
+                module_candidates = [s for s in self._by_simple.get(simple, [])
+                                     if s.file in module_files]
+                module_hit = self._unique(module_candidates)
+                if module_hit is not None:
+                    return ResolutionOutcome(self._target(module_hit), "receiver_imported_module", 0.95)
+                names = tuple(sorted({f"{s.file}::{s.qualified_name}" for s in module_candidates}))
+                if len(names) > 1:
+                    return ResolutionOutcome(None, "receiver_module_ambiguous", 0.0, names)
+                return ResolutionOutcome(None, "receiver_module_no_definition")
+            return ResolutionOutcome(None, "receiver_module_no_internal_definition")
+
+        bound_class = (local_instances or {}).get(recv)
+        if bound_class:
+            local_methods = [s for s in self._by_simple.get(simple, [])
+                             if s.kind == "method"
+                             and s.qualified_name.rsplit(".", 1)[0].split(".")[-1] == bound_class]
+            same_file_methods = [s for s in local_methods if s.file == from_file]
+            pool = same_file_methods or local_methods
+            method_hit = self._unique(pool)
+            if method_hit is not None:
+                return ResolutionOutcome(self._target(method_hit), "receiver_local_instance", 0.95)
+            names = tuple(sorted({f"{s.file}::{s.qualified_name}" for s in pool}))
+            if len(names) > 1:
+                return ResolutionOutcome(None, "receiver_instance_ambiguous", 0.0, names)
+            if not pool:
+                return ResolutionOutcome(None, "receiver_instance_no_definition")
 
         hit = self._by_file_simple.get((from_file, simple))
         if hit is not None:
@@ -316,7 +365,7 @@ class SymbolTable:
 
         distinct = sorted({f"{c.file}::{c.qualified_name}" for c in candidates})
         distinct_files = {c.file for c in candidates}
-        if len(distinct_files) > 1:
+        if len(distinct) > 1:
             return ResolutionOutcome(None, "multiple_candidates", 0.0, tuple(distinct))
         return ResolutionOutcome(None, "no_candidate")
 
@@ -340,7 +389,12 @@ class SymbolTable:
             return None
 
         # Relative imports (``from . import x`` / ``from ..pkg import y``).
-        if is_relative or module.startswith("."):
+        if module.startswith(("./", "../", ".\\", "..\\")):
+            resolved_module = self._resolve_relative_path_module(module, from_file)
+            if resolved_module is None:
+                return None
+            module = resolved_module
+        elif is_relative or module.startswith("."):
             resolved_module = self._resolve_relative_module(module, from_file)
             if resolved_module is None:
                 return None
@@ -362,6 +416,17 @@ class SymbolTable:
         suffix_file = self._unique_module_by_suffix(module)
         if suffix_file is not None:
             return self._import_target(suffix_file)
+
+        # Java imports name a package plus class; Go/C# imports often name a
+        # package directory rather than a concrete file module.
+        for name in imported_names or []:
+            full_name = f"{module}.{name}"
+            named_file = self._module_to_file.get(full_name) or self._unique_module_by_suffix(full_name)
+            if named_file is not None:
+                return self._import_target(named_file)
+        package_files = self._package_files_by_suffix(module)
+        if len(package_files) == 1:
+            return self._import_target(package_files[0])
 
         # Package re-export: ``from pkg import name`` where ``pkg`` re-exports
         # ``name`` from another module in the package.
@@ -425,6 +490,40 @@ class SymbolTable:
         resolved = ".".join(p for p in target_parts if p)
         return resolved or None
 
+    def _resolve_relative_path_module(self, module: str, from_file: str) -> str | None:
+        """Resolve JS/TS relative path imports against the source directory."""
+        path = _normalize_path(from_file)
+        directory = path.rsplit("/", 1)[0] if "/" in path else ""
+        parts = [part for part in directory.split("/") if part]
+        raw = module.replace("\\", "/")
+        for part in raw.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    return None
+                parts.pop()
+            else:
+                parts.append(part)
+        return _module_key("/".join(parts))
+
+    def _package_files_by_suffix(self, package: str) -> list[str]:
+        """Return source files beneath a package path suffix, deterministically."""
+        dotted = package.replace("/", ".").replace("\\", ".").strip(".").casefold()
+        suffix = dotted.split(".")[-1] if dotted else ""
+        matches: list[str] = []
+        for file in self._file_to_module:
+            path = _normalize_path(file)
+            directory = path.rsplit("/", 1)[0] if "/" in path else ""
+            directory_key = directory.replace("/", ".").casefold()
+            if directory_key and (
+                directory_key == dotted
+                or directory_key.endswith("." + dotted)
+                or directory.split("/")[-1].casefold() == suffix
+            ):
+                matches.append(file)
+        return sorted(set(matches))
+
     def _unique_module_by_suffix(self, module: str) -> str | None:
         """Return the single file whose module key ends with ``module``."""
         matches = sorted(
@@ -448,8 +547,8 @@ class SymbolTable:
         """
         if not symbols:
             return None
-        distinct_files = sorted({s.file for s in symbols})
-        if len(distinct_files) != 1:
+        distinct_definitions = {(s.file, s.qualified_name) for s in symbols}
+        if len(distinct_definitions) != 1:
             return None
         # Deterministic pick within the single file: lowest span, then name.
         return sorted(symbols, key=lambda s: (s.span, s.qualified_name))[0]

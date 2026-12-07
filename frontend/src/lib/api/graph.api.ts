@@ -63,6 +63,7 @@ export interface ReferenceMetrics {
   internal_total: number;
   external_references: number;
   references_not_analyzed_cap: number;
+  coverage_gaps?: number;
   internal_resolution_rate: number | null;
 }
 
