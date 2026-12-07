@@ -122,6 +122,7 @@ class ParsedClass:
     is_enum: bool = False
     # Class-level attributes/fields detected
     attributes: list[str] = field(default_factory=list)
+    attribute_types: dict[str, str] = field(default_factory=dict)
 
     def method_count(self) -> int:
         return len(self.methods)
@@ -186,6 +187,8 @@ class ParsedFile:
     is_config_file: bool = False
     # Module-level docstring (author intent for the whole file), if present
     docstring: str | None = None
+    # Module-level names whose class/container type is explicit in source.
+    module_instances: dict[str, str] = field(default_factory=dict)
 
     def has_errors(self) -> bool:
         return len(self.parse_errors) > 0
@@ -398,6 +401,22 @@ class PythonASTParser(LanguageParser):
         # Module-level docstring — the author's own statement of file intent.
         result.docstring = ast.get_docstring(tree)
 
+        for node in ast.iter_child_nodes(tree):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            value = node.value
+            annotation = (
+                self._annotation_type(node.annotation)
+                if isinstance(node, ast.AnnAssign) else None
+            )
+            inferred = annotation or self._value_type(value)
+            if not inferred:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    result.module_instances[target.id] = inferred
+
         # Extract imports
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -473,15 +492,63 @@ class PythonASTParser(LanguageParser):
             for b in base_classes
         )
 
-        # Extract class-level attributes (annotated assignments)
+        # Extract class-level and instance attribute types from deterministic
+        # annotations and assignment expressions.
         attributes = []
+        attribute_types: dict[str, str] = {}
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
                 attributes.append(child.target.id)
+                inferred = self._annotation_type(child.annotation)
+                if inferred:
+                    attribute_types[child.target.id] = inferred
             elif isinstance(child, ast.Assign):
                 for target in child.targets:
                     if isinstance(target, ast.Name):
                         attributes.append(target.id)
+
+        inferred_attributes: dict[str, set[str]] = {}
+        method_nodes = [
+            n for n in ast.iter_child_nodes(node)
+            if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+        ]
+        for method_node in method_nodes:
+            params = {
+                arg.arg: self._annotation_type(arg.annotation)
+                for arg in method_node.args.args
+                if arg.annotation
+            }
+            pending = list(method_node.body)
+            while pending:
+                child = pending.pop()
+                if isinstance(
+                    child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef
+                ):
+                    continue
+                pending.extend(ast.iter_child_nodes(child))
+                target = child.target if isinstance(child, ast.AnnAssign) else None
+                targets = (
+                    child.targets if isinstance(child, ast.Assign)
+                    else ([target] if target else [])
+                )
+                for assigned in targets:
+                    if not (
+                        isinstance(assigned, ast.Attribute)
+                        and isinstance(assigned.value, ast.Name)
+                        and assigned.value.id == "self"
+                    ):
+                        continue
+                    typ = (
+                        self._annotation_type(child.annotation)
+                        if isinstance(child, ast.AnnAssign) else None
+                    )
+                    value_name = ast.unparse(child.value) if child.value else ""
+                    typ = typ or params.get(value_name) or self._value_type(child.value)
+                    if typ and assigned.attr not in attribute_types:
+                        inferred_attributes.setdefault(assigned.attr, set()).add(typ)
+        for name, types in inferred_attributes.items():
+            if len(types) == 1:
+                attribute_types[name] = next(iter(types))
 
         parsed_class = ParsedClass(
             name=node.name,
@@ -494,6 +561,7 @@ class PythonASTParser(LanguageParser):
             is_interface=is_interface,
             is_enum=is_enum,
             attributes=attributes[:30],  # cap to avoid memory bloat
+            attribute_types=attribute_types,
         )
 
         # Extract methods
@@ -525,9 +593,14 @@ class PythonASTParser(LanguageParser):
         This matches the standard McCabe complexity definition.
         """
         params = []
+        parameter_types: dict[str, str] = {}
         for arg in node.args.args:
             if arg.arg != "self" and arg.arg != "cls":
                 params.append(arg.arg)
+                if arg.annotation:
+                    annotation = self._annotation_type(arg.annotation)
+                    if annotation:
+                        parameter_types[arg.arg] = annotation
 
         # Extract return type annotation
         return_type = None
@@ -603,7 +676,9 @@ class PythonASTParser(LanguageParser):
             max_depth = max(max_depth, depth)
 
             for child in ast.iter_child_nodes(subtree):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+                ):
                     # Nested definitions have their own scope and metrics.
                     continue
                 if isinstance(child, (ast.If, ast.IfExp)):
@@ -668,7 +743,9 @@ class PythonASTParser(LanguageParser):
         unique_calls = all_unique_calls[:20]  # cap at 20
         calls_dropped = max(0, len(all_unique_calls) - len(unique_calls))
 
-        local_instances: dict[str, str] = {}
+        local_type_candidates: dict[str, set[str]] = {
+            name: {type_name} for name, type_name in parameter_types.items()
+        }
 
         def collect_local_instances(scope: ast.AST) -> None:
             for child in ast.iter_child_nodes(scope):
@@ -676,14 +753,23 @@ class PythonASTParser(LanguageParser):
                     continue
                 if isinstance(child, (ast.Assign, ast.AnnAssign)):
                     value = child.value
-                    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                        targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-                        for assigned in targets:
-                            if isinstance(assigned, ast.Name):
-                                local_instances[assigned.id] = value.func.id
+                    targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                    annotated = (
+                        self._annotation_type(child.annotation)
+                        if isinstance(child, ast.AnnAssign) else None
+                    )
+                    inferred = annotated or self._value_type(value)
+                    for assigned in targets:
+                        if isinstance(assigned, ast.Name) and inferred:
+                            local_type_candidates.setdefault(assigned.id, set()).add(inferred)
                 collect_local_instances(child)
 
         collect_local_instances(ast.Module(body=node.body, type_ignores=[]))
+        local_instances = {
+            name: next(iter(types))
+            for name, types in local_type_candidates.items()
+            if len(types) == 1
+        }
 
         fn = ParsedFunction(
             name=node.name,
@@ -711,6 +797,44 @@ class PythonASTParser(LanguageParser):
             route_info=route_info,
         )
         return fn
+
+    @staticmethod
+    def _annotation_type(annotation: ast.expr | None) -> str | None:
+        if annotation is None:
+            return None
+        value = ast.unparse(annotation).split("[")[0].split(".")[-1]
+        if value in {"dict", "defaultdict"}:
+            return "@dict"
+        if value in {"list", "set", "tuple", "str"}:
+            return f"@{value}"
+        return value if value.isidentifier() else None
+
+    @staticmethod
+    def _value_type(value: ast.expr | None) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, ast.Dict):
+            return "@dict"
+        if isinstance(value, ast.List):
+            return "@list"
+        if isinstance(value, ast.Set):
+            return "@set"
+        if isinstance(value, ast.Tuple):
+            return "@tuple"
+        if isinstance(value, ast.Constant):
+            return "@str" if isinstance(value.value, str) else None
+        if isinstance(value, ast.Call):
+            name = ast.unparse(value.func).split(".")[-1]
+            if name in {"dict", "defaultdict"}:
+                return "@dict"
+            if name == "list":
+                return "@list"
+            if name == "set":
+                return "@set"
+            if name == "tuple":
+                return "@tuple"
+            return name if name.isidentifier() else None
+        return None
 
 
 

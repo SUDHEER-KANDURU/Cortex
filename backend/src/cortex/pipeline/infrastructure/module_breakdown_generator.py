@@ -18,6 +18,9 @@ from collections import defaultdict
 
 from cortex.graph.domain.entities import GraphNode, NodeType, RelationshipType
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
+from cortex.pipeline.infrastructure.generator_utils import (
+    graph_is_tiny, insufficient_structure_report,
+)
 
 
 # ─── Layer detection patterns ─────────────────────────────────────────────────
@@ -113,6 +116,8 @@ class ModuleBreakdownGenerator:
 
     def generate(self, graph: GraphBuildResult, repo_name: str) -> str:
         """Generate full module breakdown as Markdown."""
+        if graph_is_tiny(graph):
+            return insufficient_structure_report("Module Breakdown", repo_name)
         analysis = self.analyze(graph, repo_name)
         return self._render_markdown(analysis)
 
@@ -331,7 +336,7 @@ class ModuleBreakdownGenerator:
         )
 
         # Resolve dependency names
-        for dep_id in my_deps:
+        for dep_id in sorted(my_deps):
             dep_node = graph.node_by_id.get(dep_id)
             if dep_node:
                 dep_path = dep_node.properties.get("path", dep_node.label)
@@ -339,7 +344,7 @@ class ModuleBreakdownGenerator:
                 analysis.depends_on.append(dep_name)
 
         # Find who depends on this module
-        for other_id, other_deps in module_deps.items():
+        for other_id, other_deps in sorted(module_deps.items()):
             if module_node.id in other_deps:
                 other_node = graph.node_by_id.get(other_id)
                 if other_node:
@@ -499,21 +504,23 @@ class ModuleBreakdownGenerator:
         # ── Executive Summary ────────────────────────────────────────────────
         lines.append("## At a Glance")
         lines.append("")
-        lines.append(f"This project is organized into **{analysis.total_modules} modules** "
-                     f"containing {analysis.total_files} files.")
+        lines.append(
+            f"Graph facts: {analysis.total_modules} module nodes and "
+            f"{analysis.total_files} file nodes."
+        )
         lines.append("")
-        lines.append(f"| What | Count | Why it matters |")
-        lines.append(f"|------|-------|---------------|")
-        lines.append(f"| Modules | {analysis.total_modules} | Separate areas of responsibility |")
-        lines.append(f"| Source Files | {analysis.total_files} | Individual code files |")
-        lines.append(f"| Classes / Interfaces | {analysis.total_classes} | Blueprints for objects and contracts |")
-        lines.append(f"| Functions / Methods | {analysis.total_functions} | Individual units of behavior |")
+        lines.append("| Graph fact | Count |")
+        lines.append("|------------|-------|")
+        lines.append(f"| Module nodes | {analysis.total_modules} |")
+        lines.append(f"| File nodes | {analysis.total_files} |")
+        lines.append(f"| Class and interface nodes | {analysis.total_classes} |")
+        lines.append(f"| Function and method nodes | {analysis.total_functions} |")
         if analysis.most_coupled_module:
-            lines.append(f"| Most Connected | `{analysis.most_coupled_module}` | Has the most dependencies (risky to change) |")
+            lines.append(f"| Highest total coupling | `{analysis.most_coupled_module}` |")
         if analysis.most_stable_module:
-            lines.append(f"| Most Stable | `{analysis.most_stable_module}` | Many things depend on it, rarely changes |")
+            lines.append(f"| Lowest instability metric | `{analysis.most_stable_module}` |")
         if analysis.most_unstable_module:
-            lines.append(f"| Most Volatile | `{analysis.most_unstable_module}` | Depends on many others, likely to change often |")
+            lines.append(f"| Highest instability metric | `{analysis.most_unstable_module}` |")
         lines.append("")
 
         # ── Circular Dependencies Warning ────────────────────────────────────
@@ -521,21 +528,15 @@ class ModuleBreakdownGenerator:
             lines.append("## ⚠ Circular Dependencies Detected")
             lines.append("")
             lines.append(
-                "**What does this mean?** These modules depend on each other in a loop — "
-                "Module A needs Module B, but Module B also needs Module A. This is like "
-                "two people who can't start work until the other person finishes first. "
-                "It makes the code harder to test, change, and understand."
+                "The graph contains directed import edges in both directions for each listed pair."
             )
             lines.append("")
-            lines.append("**Affected pairs** (each depends on the other):")
+            lines.append("**Graph evidence: reciprocal import pairs**")
             lines.append("")
             for src, tgt in analysis.circular_dependencies[:5]:
                 lines.append(f"- `{src}` &harr; `{tgt}`")
             lines.append("")
-            lines.append(
-                "> Circular dependencies make modules harder to test in isolation "
-                "and can cause import-order bugs."
-            )
+            lines.append("> This report identifies graph edges; it does not establish runtime impact.")
             lines.append("")
 
         # ── Module Details ───────────────────────────────────────────────────
@@ -547,7 +548,7 @@ class ModuleBreakdownGenerator:
             lines.append("")
 
             # Layer badge
-            layer_badge = f"**Layer:** {mod.detected_layer.title()}"
+            layer_badge = f"**Path/content layer hint:** {mod.detected_layer.title()}"
             if mod.detected_responsibilities:
                 layer_badge += f" · **Responsibilities:** {', '.join(mod.detected_responsibilities)}"
             lines.append(layer_badge)
@@ -590,7 +591,7 @@ class ModuleBreakdownGenerator:
 
             # Risks
             if mod.risks:
-                lines.append("**Risks:**")
+                lines.append("**Threshold signals (heuristic):**")
                 for risk in mod.risks:
                     lines.append(f"- {risk}")
                 lines.append("")

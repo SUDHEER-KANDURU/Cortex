@@ -31,6 +31,7 @@ Zero framework dependencies — plain dataclasses consistent with
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -79,6 +80,39 @@ def _is_package_initializer(path: str) -> bool:
         or stem == "index" and extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
         or stem == "mod" and extension == ".rs"
     )
+
+
+def path_aliases_from_file_contents(file_contents: dict[str, str]) -> dict[str, str]:
+    """Read deterministic TS/JS path aliases from fetched repository configs."""
+    aliases: dict[str, str] = {}
+    for config_path in sorted(file_contents):
+        if config_path.rsplit("/", 1)[-1] not in {"tsconfig.json", "jsconfig.json"}:
+            continue
+        try:
+            config = json.loads(file_contents[config_path])
+            options = config.get("compilerOptions", {})
+            base = options.get("baseUrl", ".")
+            paths = options.get("paths", {})
+            normalized_config = _normalize_path(config_path)
+            config_dir = (
+                normalized_config.rsplit("/", 1)[0]
+                if "/" in normalized_config else ""
+            )
+            for alias, targets in sorted(paths.items()):
+                if (
+                    not isinstance(targets, list) or len(targets) != 1
+                    or not isinstance(targets[0], str)
+                ):
+                    continue
+                prefix = alias.rstrip("*").rstrip("/")
+                target = targets[0].rstrip("*").rstrip("/")
+                if not prefix or not target:
+                    continue
+                root = "/".join(part for part in (config_dir, base, target) if part and part != ".")
+                aliases[prefix] = _normalize_path(root)
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return aliases
 
 
 @dataclass
@@ -165,6 +199,9 @@ class SymbolTable:
     _reexports: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     #: file path → {import alias/name → module key} for that file.
     _import_aliases: dict[str, dict[str, str]] = field(default_factory=lambda: defaultdict(dict))
+    _class_attributes: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    _class_bases: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    _module_instances: dict[str, dict[str, str]] = field(default_factory=dict)
 
     # ── Construction ──────────────────────────────────────────────────────────
 
@@ -184,6 +221,7 @@ class SymbolTable:
 
     def _ingest_file(self, parsed_file: ParsedFile) -> None:
         path = parsed_file.path
+        self._module_instances[path] = dict(parsed_file.module_instances)
         module_key = _module_key(path)
         if module_key:
             self._module_to_file.setdefault(module_key, path)
@@ -195,6 +233,9 @@ class SymbolTable:
 
         # Classes, their methods, and re-export surface.
         for cls_def in parsed_file.classes:
+            class_key = (path, cls_def.name)
+            self._class_attributes[class_key] = dict(cls_def.attribute_types)
+            self._class_bases[class_key] = list(cls_def.base_classes)
             kind = "enum" if cls_def.is_enum else ("interface" if cls_def.is_interface else "class")
             self.add(cls_def.name, path, kind, (cls_def.line_start, cls_def.line_end))
             for method in cls_def.methods:
@@ -302,6 +343,42 @@ class SymbolTable:
         prefix = parts[0] if len(parts) > 1 else ""
         recv = (receiver or (prefix if prefix in {"self", "cls", "this"} else "")).strip()
 
+        receiver_type = None
+        if recv in {"self", "cls", "this"} and parent_class:
+            receiver_type = parent_class
+        elif recv.startswith("self.") and parent_class:
+            receiver_type = self._class_attributes.get((from_file, parent_class), {}).get(recv[5:])
+        else:
+            receiver_type = (local_instances or {}).get(recv)
+            if receiver_type is None:
+                receiver_type = self._module_instances.get(from_file, {}).get(recv)
+
+        if receiver_type and receiver_type.startswith("@"):
+            return ResolutionOutcome(None, "builtin_container_method", 1.0)
+
+        if receiver_type:
+            typed_outcome = self._resolve_typed_receiver(
+                simple, receiver_type, from_file, parent_class
+            )
+            if typed_outcome is not None:
+                if typed_outcome.target:
+                    if (
+                        typed_outcome.reason == "receiver_typed_class"
+                        and recv in {"self", "cls", "this"}
+                    ):
+                        reason, confidence = "receiver_same_class", 1.0
+                    elif (
+                        typed_outcome.reason == "receiver_typed_class"
+                        and recv.startswith("self.")
+                    ):
+                        reason, confidence = "receiver_typed_attribute", 0.98
+                    elif typed_outcome.reason == "receiver_typed_class":
+                        reason, confidence = "receiver_local_instance", 0.98
+                    else:
+                        return typed_outcome
+                    return ResolutionOutcome(typed_outcome.target, reason, confidence)
+                return typed_outcome
+
         if recv in {"self", "cls", "this"} and parent_class:
             hit = self._by_class_method.get((parent_class, simple))
             if hit is not None:
@@ -319,7 +396,9 @@ class SymbolTable:
                                      if s.file in module_files]
                 module_hit = self._unique(module_candidates)
                 if module_hit is not None:
-                    return ResolutionOutcome(self._target(module_hit), "receiver_imported_module", 0.95)
+                    return ResolutionOutcome(
+                        self._target(module_hit), "receiver_imported_module", 0.95
+                    )
                 names = tuple(sorted({f"{s.file}::{s.qualified_name}" for s in module_candidates}))
                 if len(names) > 1:
                     return ResolutionOutcome(None, "receiver_module_ambiguous", 0.0, names)
@@ -341,6 +420,22 @@ class SymbolTable:
                 return ResolutionOutcome(None, "receiver_instance_ambiguous", 0.0, names)
             if not pool:
                 return ResolutionOutcome(None, "receiver_instance_no_definition")
+
+        # A bare imported class constructor is scoped to the imported module.
+        imported_module = aliases.get(simple)
+        if imported_module:
+            target_file = self.resolve_import(imported_module, from_file, [simple])
+            if target_file:
+                class_candidates = [
+                    symbol for symbol in self._by_simple.get(simple, [])
+                    if (
+                        symbol.file == target_file.file
+                        and symbol.kind in {"class", "interface", "enum"}
+                    )
+                ]
+                hit = self._unique(class_candidates)
+                if hit:
+                    return ResolutionOutcome(self._target(hit), "imported_class", 0.98)
 
         hit = self._by_file_simple.get((from_file, simple))
         if hit is not None:
@@ -368,6 +463,106 @@ class SymbolTable:
         if len(distinct) > 1:
             return ResolutionOutcome(None, "multiple_candidates", 0.0, tuple(distinct))
         return ResolutionOutcome(None, "no_candidate")
+
+    def _resolve_typed_receiver(
+        self, method: str, type_name: str, from_file: str, parent_class: str
+    ) -> ResolutionOutcome | None:
+        """Resolve only methods on the evidenced class and its known bases."""
+        class_files = self._class_files(type_name, from_file)
+        if not class_files:
+            return ResolutionOutcome(None, "receiver_typed_external", 0.9)
+        implementation = self._resolve_interface_implementation(
+            method, type_name, class_files
+        )
+        if implementation is not None:
+            return implementation
+        distances: dict[tuple[str, str], int] = {}
+        frontier = [(path, type_name, 0) for path in class_files]
+        while frontier:
+            path, name, distance = frontier.pop()
+            key = (path, name)
+            if key in distances and distances[key] <= distance:
+                continue
+            distances[key] = distance
+            for base in self._class_bases.get(key, []):
+                frontier.extend(
+                    (base_path, base, distance + 1)
+                    for base_path in self._class_files(base, path)
+                )
+        candidates = [
+            symbol for symbol in self._by_simple.get(method, [])
+            if symbol.kind == "method"
+            and (symbol.file, symbol.qualified_name.rsplit(".", 1)[0]) in distances
+        ]
+        if candidates:
+            nearest = min(
+                distances[(symbol.file, symbol.qualified_name.rsplit(".", 1)[0])]
+                for symbol in candidates
+            )
+            candidates = [
+                symbol for symbol in candidates
+                if distances[(symbol.file, symbol.qualified_name.rsplit(".", 1)[0])] == nearest
+            ]
+        hit = self._unique(candidates)
+        if hit:
+            return ResolutionOutcome(self._target(hit), "receiver_typed_class", 0.98)
+        names = tuple(sorted({f"{s.file}::{s.qualified_name}" for s in candidates}))
+        if names:
+            return ResolutionOutcome(None, "receiver_typed_class_ambiguous", 0.0, names)
+        return ResolutionOutcome(None, "receiver_typed_class_no_method")
+
+    def _resolve_interface_implementation(
+        self, method: str, interface_name: str, interface_files: list[str]
+    ) -> ResolutionOutcome | None:
+        """Prefer a sole concrete implementation of a typed interface method."""
+        is_interface = any(
+            symbol.kind == "interface" and symbol.file in interface_files
+            for symbol in self._by_simple.get(interface_name, [])
+        )
+        if not is_interface:
+            return None
+        implementations: list[Symbol] = []
+        for (file_path, class_name), bases in self._class_bases.items():
+            if interface_name not in {base.rsplit(".", 1)[-1] for base in bases}:
+                continue
+            owner = next((
+                symbol for symbol in self._by_simple.get(class_name, [])
+                if symbol.file == file_path and symbol.kind == "class"
+            ), None)
+            if owner is None:
+                continue
+            implementations.extend(
+                symbol for symbol in self._by_simple.get(method, [])
+                if symbol.file == file_path
+                and symbol.kind == "method"
+                and symbol.qualified_name.rsplit(".", 1)[0] == class_name
+            )
+        distinct = {
+            (symbol.file, symbol.qualified_name): symbol for symbol in implementations
+        }
+        if len(distinct) == 1:
+            target = next(iter(distinct.values()))
+            return ResolutionOutcome(self._target(target), "receiver_single_interface_implementation", 0.98)
+        if len(distinct) > 1:
+            names = tuple(sorted(f"{file}::{name}" for file, name in distinct))
+            return ResolutionOutcome(None, "receiver_interface_implementations_ambiguous", 0.0, names)
+        return None
+
+    def _class_files(self, name: str, from_file: str) -> list[str]:
+        """Use a file-local or imported class definition; otherwise retain all."""
+        classes = [s for s in self._by_simple.get(name, [])
+                   if s.kind in {"class", "interface", "enum"}]
+        local = [s for s in classes if s.file == from_file]
+        if local:
+            return [s.file for s in local]
+        module = self._import_aliases.get(from_file, {}).get(name)
+        if module:
+            resolved = self.resolve_import(module, from_file, [name])
+            if resolved:
+                imported = [s.file for s in classes if s.file == resolved.file]
+                if imported:
+                    return imported
+        return sorted({s.file for s in classes})
 
     def resolve_import(
         self,

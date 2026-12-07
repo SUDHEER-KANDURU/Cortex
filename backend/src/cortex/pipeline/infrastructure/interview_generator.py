@@ -24,8 +24,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from collections import defaultdict
 
-from cortex.graph.domain.entities import GraphEdge, NodeType, RelationshipType
+from cortex.graph.domain.entities import GraphEdge, GraphNode, NodeType, RelationshipType
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
+from cortex.pipeline.infrastructure.generator_utils import (
+    graph_is_tiny, insufficient_structure_report,
+)
 
 
 @dataclass
@@ -67,6 +70,8 @@ class InterviewQuestionsGenerator:
 
     def generate(self, graph: GraphBuildResult, repo_name: str) -> str:
         """Generate interview questions as Markdown."""
+        if graph_is_tiny(graph):
+            return insufficient_structure_report("Interview Questions", repo_name)
         result = self.analyze(graph, repo_name)
         return self._render_markdown(result)
 
@@ -129,6 +134,14 @@ class InterviewQuestionsGenerator:
         ]
         if len(layer_modules) >= 3:
             paths = [str(m.properties.get("path", m.label)) for m in layer_modules[:6]]
+            source_paths = {
+                str(file.properties.get("path", ""))
+                for file in graph.nodes_by_type(NodeType.FILE)
+            }
+            supporting_files = sorted(
+                path for path in source_paths
+                if any(path.startswith(module_path.rstrip("/") + "/") for module_path in paths)
+            )
             questions.append(InterviewQuestion(
                 question=(
                     f"This repository uses a layered architecture with modules like "
@@ -138,7 +151,7 @@ class InterviewQuestionsGenerator:
                 ),
                 category="Architecture",
                 difficulty="Mid",
-                source_files=paths[:4],
+                source_files=supporting_files[:4],
                 reason="Layered architecture detected from module naming patterns.",
                 expected_concepts=[
                     "Dependency inversion", "Separation of concerns",
@@ -323,7 +336,7 @@ class InterviewQuestionsGenerator:
                         ),
                         category="Dependencies",
                         difficulty="Senior",
-                        source_files=[mod_name],
+                        source_files=self._files_for_module(mod_node, graph)[:4],
                         evidence_metric=f"fan_out={len(high_fanout[1])}",
                         reason="Highest fan-out module — changes here may cascade widely.",
                         expected_concepts=[
@@ -339,6 +352,16 @@ class InterviewQuestionsGenerator:
                     ))
 
         return questions
+
+    @staticmethod
+    def _files_for_module(module: GraphNode, graph: GraphBuildResult) -> list[str]:
+        """Return source-file paths contained by a graph module."""
+        module_path = str(module.properties.get("path", "")).rstrip("/")
+        return sorted(
+            str(node.properties.get("path"))
+            for node in graph.nodes_by_type(NodeType.FILE)
+            if str(node.properties.get("path", "")).startswith(module_path + "/")
+        )
 
     def _design_questions(self, classes, interfaces, graph, edges_from, edges_to) -> list[InterviewQuestion]:
         """Questions about design patterns and decisions."""
@@ -476,7 +499,7 @@ class InterviewQuestionsGenerator:
         questions: list[InterviewQuestion] = []
 
         if tests:
-            test_files = list(set(str(t.properties.get("file", "")) for t in tests[:20]))
+            test_files = sorted({str(t.properties.get("file", "")) for t in tests[:20]})
 
             questions.append(InterviewQuestion(
                 question=(
@@ -502,27 +525,6 @@ class InterviewQuestionsGenerator:
                     "requires runtime instrumentation."
                 ),
             ))
-        else:
-            questions.append(InterviewQuestion(
-                question=(
-                    f"No test files were detected in this repository. "
-                    f"If you were to add a testing strategy from scratch, "
-                    f"which module would you test first and why?"
-                ),
-                category="Testing",
-                difficulty="Junior",
-                reason="No tests detected — testing strategy is a critical gap.",
-                expected_concepts=[
-                    "Test pyramid", "Unit vs integration tests",
-                    "High-value test targets", "Risk-based prioritization",
-                ],
-                model_answer_outline=(
-                    "Start with the domain/core layer — it has the most business logic "
-                    "and fewest external dependencies (easiest to unit test). Then add "
-                    "integration tests for API endpoints. Test the highest-complexity "
-                    "functions first — they have the most branches to cover."
-                ),
-            ))
 
         return questions
 
@@ -532,6 +534,10 @@ class InterviewQuestionsGenerator:
 
         lines.append(f"# Interview Questions — {result.repo_name}")
         lines.append("")
+
+        if not result.questions:
+            lines.append("Not enough structure detected to generate graph-specific questions.")
+            return "\n".join(lines)
         lines.append(
             "> **What are these?** These are interview questions that test whether "
             "someone truly understands THIS specific codebase — not generic programming "

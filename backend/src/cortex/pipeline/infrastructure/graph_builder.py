@@ -518,6 +518,8 @@ class GraphBuilder:
                         receiver_root = (occurrence.receiver or "").split(".", 1)[0].split("(", 1)[0]
                         if resolved is not None:
                             resolution, why, cands = Resolution.UNRESOLVED, "target_node_missing", ()
+                        elif outcome.reason in {"builtin_container_method", "receiver_typed_external"}:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, outcome.reason, ()
                         elif raw_call in file_externals or short in file_externals or receiver_root in file_externals:
                             resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "imported_external", ()
                         elif outcome.candidates:
