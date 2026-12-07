@@ -786,8 +786,10 @@ class TreeSitterParser(LanguageParser):
         is_async = self._is_async(node, source)
         decorators = self._decorators_before(node, source)
 
-        branch_count, calls = self._complexity_and_calls(node, source)
+        call_lines: dict[str, int] = {}
+        branch_count, calls = self._complexity_and_calls(node, source, call_lines)
         cyclomatic = 1 + branch_count
+        unique_calls = list(dict.fromkeys(calls))
         nesting = self._nesting_depth(node)
 
         is_test = name.lower().startswith("test") or "test" in name.lower()[:5]
@@ -808,7 +810,9 @@ class TreeSitterParser(LanguageParser):
             branch_count=branch_count,
             nesting_depth=nesting,
             call_count=len(calls),
-            calls=list(dict.fromkeys(calls))[:20],
+            calls=unique_calls[:20],
+            call_sites={c: call_lines[c] for c in unique_calls[:20] if call_lines.get(c)},
+            calls_dropped=max(0, len(unique_calls) - 20),
             is_test=is_test,
             is_endpoint=is_endpoint,
             route_info=route_info,
@@ -868,7 +872,12 @@ class TreeSitterParser(LanguageParser):
 
 
     # ── Complexity + call targets ────────────────────────────────────────────
-    def _complexity_and_calls(self, node: Node, source: bytes) -> tuple[int, list[str]]:
+    def _complexity_and_calls(
+        self,
+        node: Node,
+        source: bytes,
+        call_lines: dict[str, int] | None = None,
+    ) -> tuple[int, list[str]]:
         """Count decision points (McCabe) and collect call targets in one walk.
 
         Nested function/method bodies are their OWN functions (parsed and scored
@@ -900,6 +909,8 @@ class TreeSitterParser(LanguageParser):
                     target = self._call_target(child, source)
                     if target:
                         calls.append(target)
+                        if call_lines is not None:
+                            call_lines.setdefault(target, child.start_point[0] + 1)
                 walk(child)
 
         walk(node)

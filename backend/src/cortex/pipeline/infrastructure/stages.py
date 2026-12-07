@@ -280,6 +280,7 @@ class GraphBuildStage(AbstractPipelineStage):
                 graph_repo = SQLiteGraphRepository(get_settings().database_url)
                 await graph_repo.save_nodes_bulk(graph_result.nodes)
                 await graph_repo.save_edges_bulk(graph_result.edges)
+                await graph_repo.save_references_bulk(graph_result.references)
                 # Do NOT call graph_repo._engine.dispose() here.
                 # SQLiteGraphRepository now uses the shared get_engine() singleton;
                 # disposing it would close the connection pool for every other

@@ -106,10 +106,17 @@ def compute_coverage(
             resolved += node_resolved
             unresolved += node_unresolved
 
+    metrics = graph_result.reference_metrics() if graph_result is not None else None
     return Coverage(
         total_files=total_files,
         analyzed_files=analyzed_files,
         resolved_references=resolved,
         unresolved_references=unresolved,
         gaps=tuple(gaps),
+        internal_resolved=metrics.internal_resolved if metrics else 0,
+        internal_ambiguous=metrics.internal_ambiguous if metrics else 0,
+        internal_unresolved=metrics.internal_unresolved if metrics else 0,
+        external_references=metrics.external if metrics else 0,
+        references_not_analyzed_cap=metrics.not_analyzed_cap if metrics else 0,
+        files_skipped=len(over_limit),
     )

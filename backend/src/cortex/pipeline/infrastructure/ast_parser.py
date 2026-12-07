@@ -57,6 +57,10 @@ class ParsedFunction:
     call_count: int = 0
     # Calls made by this function (list of qualified names or identifiers)
     calls: list[str] = field(default_factory=list)
+    # First call-site line (1-based) for each name in ``calls``.
+    call_sites: dict[str, int] = field(default_factory=dict)
+    # Unique call targets dropped by the per-function parser cap (never silent).
+    calls_dropped: int = 0
     # Whether this looks like a test function
     is_test: bool = False
     # Whether this is an API endpoint (has route decorator)
@@ -578,6 +582,7 @@ class PythonASTParser(LanguageParser):
         call_count    = 0
         max_depth     = 0
         calls_made: list[str] = []
+        call_lines: dict[str, int] = {}
 
         def _walk_complexity(subtree: ast.AST, depth: int) -> None:
             nonlocal branch_count, call_count, max_depth
@@ -618,11 +623,13 @@ class PythonASTParser(LanguageParser):
                             parts = call_name.split(".")
                             # Keep class.method or just method
                             if len(parts) >= 2 and parts[0] == "self":
-                                calls_made.append(".".join(parts[1:]))
+                                recorded = ".".join(parts[1:])
                             else:
-                                calls_made.append(parts[-1])
+                                recorded = parts[-1]
                         else:
-                            calls_made.append(call_name)
+                            recorded = call_name
+                        calls_made.append(recorded)
+                        call_lines.setdefault(recorded, getattr(child, "lineno", 0))
                     except Exception:
                         pass
                     _walk_complexity(child, depth)
@@ -633,7 +640,9 @@ class PythonASTParser(LanguageParser):
         cyclomatic = 1 + branch_count
 
         # Deduplicate calls (keep unique call targets)
-        unique_calls = list(dict.fromkeys(calls_made))[:20]  # cap at 20
+        all_unique_calls = list(dict.fromkeys(calls_made))
+        unique_calls = all_unique_calls[:20]  # cap at 20
+        calls_dropped = max(0, len(all_unique_calls) - len(unique_calls))
 
         fn = ParsedFunction(
             name=node.name,
@@ -652,6 +661,8 @@ class PythonASTParser(LanguageParser):
             nesting_depth=max_depth,
             call_count=call_count,
             calls=unique_calls,
+            call_sites={c: call_lines[c] for c in unique_calls if call_lines.get(c)},
+            calls_dropped=calls_dropped,
             is_test=is_test,
             is_endpoint=is_endpoint,
             route_info=route_info,

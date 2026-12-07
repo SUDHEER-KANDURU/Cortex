@@ -16,6 +16,10 @@ class ArchitectureDiagramGenerator:
             "Module layers are inferred from repository structure.",
             f"Shown: {len(view.nodes)} modules and {len(view.edges)} dependencies. "
             f"Outside this view: {view.omitted_nodes} modules and {view.omitted_edges} dependencies.",
+            *(
+                [f"Excluded on purpose (vendor/build directories): {view.excluded_files} files."]
+                if view.excluded_files else []
+            ),
             "",
             "```mermaid",
             "flowchart LR",

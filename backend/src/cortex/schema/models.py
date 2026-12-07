@@ -124,6 +124,28 @@ class GraphEdgeModel(Base):
     __table_args__ = (Index("ix_graph_edges_job_rel", "job_id", "relationship"),)
 
 
+class GraphReferenceModel(Base):
+    """A source reference that did NOT become a graph edge (see
+    ``cortex.graph.domain.references``): external, ambiguous or unresolved."""
+
+    __tablename__ = "graph_references"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    source_node_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    source_file: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_name: Mapped[str] = mapped_column(String(300), nullable=False)
+    resolution: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(String(60), nullable=False)
+    candidates: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+    __table_args__ = (Index("ix_graph_references_job_res", "job_id", "resolution"),)
+
+
 class ChatSessionModel(Base):
     """A chat conversation tied to one job/repo analysis.
 

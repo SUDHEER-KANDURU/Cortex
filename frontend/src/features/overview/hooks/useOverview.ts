@@ -7,6 +7,7 @@
 import { useEffect, useState } from 'react';
 import { getOverview, getHealth, type OverviewData, type HealthData } from '@/lib/api/overview.api';
 import { getInsights } from '@/lib/api/insights.api';
+import { getReferenceMetrics, type ReferenceMetrics } from '@/lib/api/graph.api';
 import type { AnalysisCoverage } from '@/types';
 
 interface UseOverviewReturn {
@@ -20,6 +21,8 @@ interface UseOverviewReturn {
    * still loads without it.
    */
   coverage: AnalysisCoverage | null;
+  /** Honest internal/external reference split; null when unavailable. */
+  referenceMetrics: ReferenceMetrics | null;
   isLoading: boolean;
   error: string | null;
 }
@@ -28,6 +31,7 @@ export function useOverview(jobId: string | null): UseOverviewReturn {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [health, setHealth] = useState<HealthData | null>(null);
   const [coverage, setCoverage] = useState<AnalysisCoverage | null>(null);
+  const [referenceMetrics, setReferenceMetrics] = useState<ReferenceMetrics | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,6 +42,7 @@ export function useOverview(jobId: string | null): UseOverviewReturn {
     setIsLoading(true);
     setError(null);
     setCoverage(null);
+    setReferenceMetrics(null);
 
     Promise.all([getOverview(jobId), getHealth(jobId)])
       .then(([overviewData, healthData]) => {
@@ -65,8 +70,17 @@ export function useOverview(jobId: string | null): UseOverviewReturn {
         if (!cancelled) setCoverage(null);
       });
 
+    // Best-effort too: older analyses report available=false.
+    getReferenceMetrics(jobId)
+      .then((metrics) => {
+        if (!cancelled) setReferenceMetrics(metrics.available ? metrics : null);
+      })
+      .catch(() => {
+        if (!cancelled) setReferenceMetrics(null);
+      });
+
     return () => { cancelled = true; };
   }, [jobId]);
 
-  return { overview, health, coverage, isLoading, error };
+  return { overview, health, coverage, referenceMetrics, isLoading, error };
 }

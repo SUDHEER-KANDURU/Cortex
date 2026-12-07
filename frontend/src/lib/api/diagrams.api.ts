@@ -18,7 +18,17 @@ export interface DiagramNode {
   inCycle: boolean;
   /** Architectural layer this node belongs to (e.g. "Application", "Domain"). */
   layer: string;
+  /** Which deterministic rule placed this node in its layer. */
+  layerReason?: string;
   properties: Record<string, unknown>;
+}
+
+/** One real source reference behind an aggregated edge. */
+export interface DiagramEdgeEvidence {
+  file: string;
+  line: number | null;
+  target: string;
+  relationship: string;
 }
 
 export interface DiagramEdge {
@@ -29,6 +39,8 @@ export interface DiagramEdge {
   type: 'imports' | 'inherits' | 'calls' | 'contains';
   weight: number;
   isCycle: boolean;
+  /** Up to three file:line references behind this edge (empty for legacy graphs). */
+  evidence?: DiagramEdgeEvidence[];
 }
 
 export interface BreadcrumbItem {
@@ -54,6 +66,14 @@ export interface DiagramData {
   drilldownTargets: DrilldownTarget[];
   omittedNodes?: number;
   omittedEdges?: number;
+  /** True whenever anything was cut from this view ("Showing X of Y"). */
+  truncated?: boolean;
+  shownNodes?: number;
+  totalNodes?: number;
+  shownEdges?: number;
+  totalEdges?: number;
+  /** Files excluded on purpose (vendor/build directories). */
+  excludedFiles?: number;
 }
 
 /**

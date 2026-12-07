@@ -55,7 +55,7 @@ function ScoreRing({ score, grade, size = 80 }: { score: number; grade: string; 
 
 // ── Main Component ────────────────────────────────────────────────────────────
 export default function RepositoryOverview({ jobId }: RepositoryOverviewProps) {
-  const { overview, health, coverage, isLoading, error } = useOverview(jobId);
+  const { overview, health, coverage, referenceMetrics, isLoading, error } = useOverview(jobId);
 
   if (isLoading) {
     return (
@@ -118,6 +118,7 @@ export default function RepositoryOverview({ jobId }: RepositoryOverviewProps) {
       {/* the real analysis coverage when available.                            */}
       <CoverageConfidence
         confidence={(h?.overall_score ?? o.overall_score) / 100}
+        referenceMetrics={referenceMetrics}
         coverage={
           coverage
             ? {
