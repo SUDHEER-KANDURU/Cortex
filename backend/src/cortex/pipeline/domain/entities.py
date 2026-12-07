@@ -123,6 +123,17 @@ class Coverage:
     resolved_references: int = 0
     unresolved_references: int = 0
     gaps: tuple[CoverageGap, ...] = ()
+    # Honest reference split (see graph.domain.reference_metrics). Internal
+    # references point at code inside the repo; external ones (stdlib,
+    # third-party, builtins) never count toward the internal rate.
+    internal_resolved: int = 0
+    internal_ambiguous: int = 0
+    internal_unresolved: int = 0
+    external_references: int = 0
+    #: References skipped by a per-function/parser cap (never dropped silently).
+    references_not_analyzed_cap: int = 0
+    #: Files skipped before parsing (repo file cap / per-file size limit).
+    files_skipped: int = 0
 
     def file_coverage_ratio(self) -> float:
         """Fraction of files analyzed (0..1). Empty repo → 1.0 (nothing missed)."""
@@ -136,6 +147,16 @@ class Coverage:
         if total <= 0:
             return 1.0
         return self.resolved_references / total
+
+    def internal_resolution_rate(self) -> float | None:
+        """Resolved share of INTERNAL references, or None when there are none.
+
+        Unlike :meth:`reference_coverage_ratio`, zero references is not 100%.
+        """
+        total = self.internal_resolved + self.internal_ambiguous + self.internal_unresolved
+        if total <= 0:
+            return None
+        return self.internal_resolved / total
 
     def gap_count(self) -> int:
         """Number of files recorded as coverage gaps."""
@@ -151,6 +172,20 @@ class Coverage:
             "file_coverage_ratio": round(self.file_coverage_ratio(), 4),
             "reference_coverage_ratio": round(self.reference_coverage_ratio(), 4),
             "gap_count": self.gap_count(),
+            "files_skipped": self.files_skipped,
+            "internal_resolved": self.internal_resolved,
+            "internal_ambiguous": self.internal_ambiguous,
+            "internal_unresolved": self.internal_unresolved,
+            "internal_total": (
+                self.internal_resolved + self.internal_ambiguous + self.internal_unresolved
+            ),
+            "external_references": self.external_references,
+            "references_not_analyzed_cap": self.references_not_analyzed_cap,
+            "internal_resolution_rate": (
+                None
+                if self.internal_resolution_rate() is None
+                else round(self.internal_resolution_rate(), 4)
+            ),
             "gaps": [
                 {"file_path": g.file_path, "reason": g.reason}
                 for g in self.gaps

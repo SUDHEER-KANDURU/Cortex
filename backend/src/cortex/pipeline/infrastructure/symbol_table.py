@@ -105,6 +105,23 @@ class ResolvedTarget:
     kind: str
 
 
+@dataclass(frozen=True)
+class ResolutionOutcome:
+    """Detailed result of resolving one call reference.
+
+    ``target`` is set only when the reference resolved to exactly one internal
+    definition. Otherwise ``candidates`` lists distinct internal definitions
+    (``file::qualified_name``, sorted) when the name is ambiguous. ``reason``
+    names the deterministic rule that decided the outcome and ``confidence``
+    is a fixed per-rule score (never model-derived).
+    """
+
+    target: ResolvedTarget | None
+    reason: str
+    confidence: float = 0.0
+    candidates: tuple[str, ...] = ()
+
+
 @dataclass
 class SymbolTable:
     """Per-repository index of symbols, exports, aliases, and module paths.
@@ -233,62 +250,75 @@ class SymbolTable:
     ) -> ResolvedTarget | None:
         """Resolve a call reference to one target, or ``None`` if uncertain.
 
+        Thin wrapper over :meth:`resolve_detailed`; ambiguous or unknown
+        references return ``None`` — never a guess (Req 3.2, Req 3.5).
+        """
+        return self.resolve_detailed(
+            reference, from_file, imports=imports, parent_class=parent_class
+        ).target
+
+    def resolve_detailed(
+        self,
+        reference: str,
+        from_file: str,
+        imports: set[str] | None = None,
+        parent_class: str = "",
+    ) -> ResolutionOutcome:
+        """Resolve a call reference and say WHY, with a deterministic confidence.
+
         Resolution uses the strongest available context first and only commits
-        to a repo-wide match when it is unique (Req 3.2, Req 3.5):
+        to a repo-wide match when it is unique:
 
-          1. ``self.<method>`` → a method of the same class,
-          2. a definition in the same file,
-          3. an exact qualified-name match (``Class.method``),
-          4. an imported symbol that resolves to exactly one definition,
-          5. a repo-wide unique definition.
+          1. ``self.<method>`` -> a method of the same class        (1.00)
+          2. a definition in the same file                          (0.95)
+          3. an exact qualified-name match (``Class.method``)       (0.95 / 0.85)
+          4. an imported symbol with exactly one definition         (0.90)
+          5. a repo-wide unique definition (name-only heuristic)    (0.70)
 
-        Ambiguous or unknown references return ``None`` — never a guess.
+        When none applies and several internal definitions in different files
+        share the name, the outcome is ``multiple_candidates`` with the sorted
+        candidate list; with no definition at all it is ``no_candidate``.
         """
         imported = imports or set()
         call = (reference or "").strip()
         if not call:
-            return None
+            return ResolutionOutcome(None, "empty_reference")
 
         parts = call.split(".")
         simple = parts[-1]
         prefix = parts[0] if len(parts) > 1 else ""
 
-        # 1. self.<method> → method of the same class.
         if prefix == "self" and parent_class:
             hit = self._by_class_method.get((parent_class, simple))
             if hit is not None:
-                return self._target(hit)
+                return ResolutionOutcome(self._target(hit), "same_class_method", 1.0)
 
-        # 2. Same-file definition.
         hit = self._by_file_simple.get((from_file, simple))
         if hit is not None:
-            return self._target(hit)
+            return ResolutionOutcome(self._target(hit), "same_file", 0.95)
 
-        # 3. Exact qualified match ("Class.method"), then the trailing pair.
         qualified_hit = self._unique(self._by_qualified.get(call, []))
         if qualified_hit is not None:
-            return self._target(qualified_hit)
+            return ResolutionOutcome(self._target(qualified_hit), "qualified_exact", 0.95)
         if len(parts) >= 2:
             tail = ".".join(parts[-2:])
             qualified_hit = self._unique(self._by_qualified.get(tail, []))
             if qualified_hit is not None:
-                return self._target(qualified_hit)
+                return ResolutionOutcome(self._target(qualified_hit), "qualified_tail", 0.85)
 
         candidates = self._by_simple.get(simple, [])
-
-        # 4. Imported symbol — only if THIS file imports something of that name
-        #    AND the name resolves to exactly one definition repo-wide.
-        if (prefix in imported or simple in imported):
-            unique = self._unique(candidates)
-            if unique is not None:
-                return self._target(unique)
-
-        # 5. Repo-wide unique definition — safe because there is no collision.
         unique = self._unique(candidates)
-        if unique is not None:
-            return self._target(unique)
 
-        return None
+        if unique is not None:
+            if prefix in imported or simple in imported:
+                return ResolutionOutcome(self._target(unique), "imported_unique", 0.9)
+            return ResolutionOutcome(self._target(unique), "repo_unique_name", 0.7)
+
+        distinct = sorted({f"{c.file}::{c.qualified_name}" for c in candidates})
+        distinct_files = {c.file for c in candidates}
+        if len(distinct_files) > 1:
+            return ResolutionOutcome(None, "multiple_candidates", 0.0, tuple(distinct))
+        return ResolutionOutcome(None, "no_candidate")
 
     def resolve_import(
         self,

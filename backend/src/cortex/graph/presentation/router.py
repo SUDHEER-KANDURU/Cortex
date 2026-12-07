@@ -11,7 +11,11 @@ from cortex.graph.presentation.models import (
     GraphNodeResponse,
     GraphEdgeResponse,
     GraphResponse,
+    GraphReferenceResponse,
+    GraphReferencesResponse,
+    ReferenceMetricsResponse,
 )
+from cortex.graph.domain.references import Resolution
 from shared.exceptions import NotFoundError, ValidationError
 
 from cortex.jobs.presentation.ownership import require_job_owner
@@ -88,6 +92,69 @@ async def get_graph(
 ) -> GraphResponse:
     nodes, edges = await service.get_graph_for_job(job_id)
     return GraphResponse.from_graph(nodes, edges)
+
+
+@router.get(
+    "/jobs/{job_id}/reference-metrics",
+    response_model=ReferenceMetricsResponse,
+    summary="Honest reference-resolution metrics",
+    description=(
+        "Internal resolved/ambiguous/unresolved vs. external reference counts "
+        "for an analysis. Jobs analysed before this evidence existed report "
+        "available=false instead of a made-up rate."
+    ),
+)
+async def get_reference_metrics(job_id: str) -> ReferenceMetricsResponse:
+    repos = await _repository.get_nodes_by_type(job_id, NodeType.REPOSITORY)
+    props = repos[0].properties if repos else {}
+    if "ref_internal_total" not in props:
+        return ReferenceMetricsResponse(available=False)
+    rate = props.get("ref_internal_resolution_rate")
+    return ReferenceMetricsResponse(
+        available=True,
+        internal_resolved=int(props.get("ref_internal_resolved", 0)),
+        internal_ambiguous=int(props.get("ref_internal_ambiguous", 0)),
+        internal_unresolved=int(props.get("ref_internal_unresolved", 0)),
+        internal_total=int(props.get("ref_internal_total", 0)),
+        external_references=int(props.get("ref_external_references", 0)),
+        references_not_analyzed_cap=int(props.get("ref_references_not_analyzed_cap", 0)),
+        internal_resolution_rate=float(rate) if rate is not None else None,
+    )
+
+
+@router.get(
+    "/jobs/{job_id}/references",
+    response_model=GraphReferencesResponse,
+    summary="References that are not internal graph edges",
+    description="External, ambiguous or unresolved references, with file and line.",
+)
+async def get_references(
+    job_id: str,
+    resolution: Resolution | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> GraphReferencesResponse:
+    rows = await _repository.get_references_by_job(
+        job_id, resolution=resolution, limit=limit, offset=offset
+    )
+    return GraphReferencesResponse(
+        references=[
+            GraphReferenceResponse(
+                id=r.id,
+                source_node_id=r.source_node_id,
+                source_file=r.source_file,
+                source_line=r.source_line,
+                kind=r.kind.value,
+                target_name=r.target_name,
+                resolution=r.resolution.value,
+                reason=r.reason,
+                candidates=list(r.candidates),
+            )
+            for r in rows
+        ],
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(

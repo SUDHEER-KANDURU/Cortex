@@ -23,6 +23,8 @@
 
 import React from 'react';
 import { CheckCircle2, AlertTriangle, Layers } from 'lucide-react';
+import type { ReferenceMetrics } from '@/lib/api/graph.api';
+import { formatReferenceSplit, REFERENCE_SPLIT_EXPLANATION } from '@/lib/referenceMetrics';
 
 /** Structured coverage stats for an analysis (Req 6.4, backed by Task 5). */
 export interface CoverageStats {
@@ -44,6 +46,8 @@ export interface CoverageConfidenceProps {
   coverageNote?: string | null;
   /** Structured coverage stats for an analysis. */
   coverage?: CoverageStats | null;
+  /** Honest internal/external reference split for an analysis. */
+  referenceMetrics?: ReferenceMetrics | null;
   className?: string;
   /** Overrides the root data-testid (defaults to "coverage-confidence"). */
   testId?: string;
@@ -61,9 +65,11 @@ export default function CoverageConfidence({
   confidence,
   coverageNote,
   coverage,
+  referenceMetrics,
   className,
   testId = 'coverage-confidence',
 }: CoverageConfidenceProps) {
+  const referenceSplit = formatReferenceSplit(referenceMetrics);
   const confidencePct = pct(confidence);
   const color = confidenceColor(confidence);
   const low = confidence < 0.5 || Boolean(coverageNote);
@@ -71,7 +77,10 @@ export default function CoverageConfidence({
 
   const hasStats = Boolean(coverage && coverage.totalFiles > 0);
   const fileRatio = hasStats ? coverage!.analyzedFiles / coverage!.totalFiles : 1;
+  // The legacy resolved/unresolved line mixes external references into the
+  // rate, so it is hidden whenever the honest split is available.
   const hasReferences =
+    referenceSplit === null &&
     coverage != null &&
     coverage.resolvedReferences != null &&
     coverage.unresolvedReferences != null &&
@@ -152,6 +161,23 @@ export default function CoverageConfidence({
               {coverage!.unresolvedReferences!.toLocaleString()} unresolved references
             </span>
           )}
+        </div>
+      )}
+
+      {/* ── Reference split (internal vs. external, never a bare 100%) ───── */}
+      {referenceSplit && (
+        <div
+          data-testid="coverage-reference-split"
+          title={REFERENCE_SPLIT_EXPLANATION}
+          style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}
+        >
+          <span style={{ fontWeight: 700, color: 'var(--text)' }}>References</span>
+          <span data-testid="reference-internal" style={{ color: 'var(--text-secondary)' }}>
+            {referenceSplit.headline}
+          </span>
+          {referenceSplit.parts.map(part => (
+            <span key={part} style={{ color: 'var(--text-muted)', fontSize: 11 }}>· {part}</span>
+          ))}
         </div>
       )}
 

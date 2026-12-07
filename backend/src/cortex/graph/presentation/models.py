@@ -89,3 +89,39 @@ class GraphResponse(BaseModel):
             node_count=len(nodes),
             edge_count=len(edges),
         )
+
+
+class ReferenceMetricsResponse(BaseModel):
+    """Honest reference-resolution split for one analysis.
+
+    ``internal_resolution_rate`` is ``None`` (not 100%) when the analysis has no
+    internal references, and for jobs analysed before reference evidence existed
+    (``available`` is False for those).
+    """
+
+    available: bool
+    internal_resolved: int = 0
+    internal_ambiguous: int = 0
+    internal_unresolved: int = 0
+    internal_total: int = 0
+    external_references: int = 0
+    references_not_analyzed_cap: int = 0
+    internal_resolution_rate: float | None = None
+
+
+class GraphReferenceResponse(BaseModel):
+    id: str
+    source_node_id: str
+    source_file: str
+    source_line: int | None
+    kind: str
+    target_name: str
+    resolution: str
+    reason: str
+    candidates: list[str]
+
+
+class GraphReferencesResponse(BaseModel):
+    references: list[GraphReferenceResponse]
+    limit: int
+    offset: int

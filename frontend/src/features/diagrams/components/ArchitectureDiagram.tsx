@@ -7,7 +7,7 @@
 // Health-coloured nodes, cycle highlighting, layer badges, legend.
 // =============================================================================
 
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -21,6 +21,7 @@ import dagre from 'dagre';
 import 'reactflow/dist/style.css';
 
 import type { DiagramData, DiagramNode, DiagramEdge } from '@/lib/api/diagrams.api';
+import { describeEdgeEvidence } from '../truncation';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -130,6 +131,7 @@ interface NodeData {
   classCount:   number;
   functionCount:number;
   layer:        string;
+  layerReason?: string;
   onClick?:     () => void;
 }
 
@@ -153,6 +155,7 @@ function ModuleNode({ data }: { data: Record<string, unknown> }) {
       tabIndex={d.onClick ? 0 : undefined}
       onKeyDown={(e) => { if (e.key === 'Enter' && d.onClick) d.onClick(); }}
       aria-label={`${d.label} — ${d.nodeType}${d.healthReason ? ` — ${d.healthReason}` : ''}`}
+      title={d.layerReason ? `Layer: ${d.layer} (${d.layerReason})` : undefined}
       style={{
         width: w,
         minHeight: NODE_HEIGHT,
@@ -403,6 +406,7 @@ export default function ArchitectureDiagram({
         classCount:    n.classCount,
         functionCount: n.functionCount,
         layer:         (n as DiagramNode & { layer?: string }).layer ?? '',
+        layerReason:   n.layerReason ?? '',
         onClick:
           data.level === 'system' && n.type === 'module'
             ? () => onDrillModule(n.label)
@@ -448,6 +452,16 @@ export default function ArchitectureDiagram({
     [],
   );
 
+  // Clicking an aggregated edge shows the real file:line references behind it.
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const onEdgeClick = useCallback((_: React.MouseEvent, edge: Edge) => {
+    setSelectedEdgeId(prev => (prev === edge.id ? null : edge.id));
+  }, []);
+  const selectedEdge = data.edges.find(e => e.id === selectedEdgeId) ?? null;
+  const selectedEvidence = selectedEdge
+    ? describeEdgeEvidence(selectedEdge.evidence, selectedEdge.weight)
+    : undefined;
+
   const isEmpty = data.nodes.length === 0;
 
   return (
@@ -467,6 +481,7 @@ export default function ArchitectureDiagram({
             edges={flowEdges}
             nodeTypes={nodeTypes}
             onNodeClick={onNodeClick}
+            onEdgeClick={onEdgeClick}
             fitView
             fitViewOptions={{ padding: 0.18 }}
             minZoom={0.25}
@@ -488,6 +503,21 @@ export default function ArchitectureDiagram({
         )}
         <Legend />
       </div>
+      {selectedEdge && (
+        <div
+          data-testid="edge-evidence"
+          role="status"
+          style={{
+            padding: '8px 14px',
+            fontSize: 11,
+            color: 'rgba(245,239,231,0.75)',
+            whiteSpace: 'pre-line',
+            borderTop: '1px solid rgba(255,255,255,0.13)',
+          }}
+        >
+          {selectedEvidence ?? 'No file/line evidence was recorded for this dependency (older analysis).'}
+        </div>
+      )}
     </div>
   );
 }

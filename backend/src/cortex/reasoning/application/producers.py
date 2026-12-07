@@ -1194,7 +1194,19 @@ def build_coverage_note(
 
     if coverage is not None:
         file_ratio = coverage.file_coverage_ratio()
-        ref_ratio = coverage.reference_coverage_ratio()
+        # Prefer the honest internal rate (None when there are no internal
+        # references); fall back to the legacy ratio for older Coverage values.
+        internal_total = (
+            coverage.internal_resolved
+            + coverage.internal_ambiguous
+            + coverage.internal_unresolved
+        )
+        if internal_total > 0:
+            ref_ratio = coverage.internal_resolution_rate()
+        elif coverage.resolved_references + coverage.unresolved_references > 0:
+            ref_ratio = coverage.reference_coverage_ratio()
+        else:
+            ref_ratio = None
         if file_ratio < LOW_FILE_COVERAGE_THRESHOLD:
             notes.append(
                 f"Only {file_ratio:.0%} of files were analyzed "
@@ -1202,7 +1214,7 @@ def build_coverage_note(
                 f"{coverage.gap_count()} file(s) could not be parsed, so this "
                 "answer may be incomplete."
             )
-        if ref_ratio < LOW_REFERENCE_COVERAGE_THRESHOLD:
+        if ref_ratio is not None and ref_ratio < LOW_REFERENCE_COVERAGE_THRESHOLD:
             notes.append(
                 f"Only {ref_ratio:.0%} of references were resolved, so some "
                 "relationships may be missing from this answer."

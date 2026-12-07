@@ -10,6 +10,7 @@
 import React from 'react';
 import { useDiagram } from '../hooks/useDiagram';
 import ArchitectureDiagram from './ArchitectureDiagram';
+import { describeTruncation } from '../truncation';
 
 interface ArchitectureDiagramPanelProps {
   jobId: string;
@@ -85,12 +86,17 @@ export default function ArchitectureDiagramPanel({ jobId }: ArchitectureDiagramP
 
   return (
     <>
+    {(() => {
+      const notice = describeTruncation(data);
+      return notice && (notice.text || notice.excluded) ? (
+        <p data-testid="diagram-truncation" role="status">
+          {notice.text} {notice.excluded}
+        </p>
+      ) : null;
+    })()}
     {data.level === 'system' && (
       <div>
-        <p>Layer labels and color cues are inferred from repository structure.</p>
-        {!!(data.omittedNodes || data.omittedEdges) && (
-          <p>{data.omittedNodes ?? 0} modules and {data.omittedEdges ?? 0} dependencies are outside this view.</p>
-        )}
+        <p>Layer labels and color cues are inferred from repository structure; hover a module to see the rule that placed it.</p>
         <label>
           Browse modules{' '}
           <select value="" onChange={event => drillToModule(event.target.value)}>

@@ -65,6 +65,8 @@ class DiagramNode:
     health_reason: str = ""
     in_cycle: bool = False
     layer: str = ""         # architectural layer label
+    # Which deterministic rule placed this node in its layer (never guessed).
+    layer_reason: str = ""
     properties: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -80,6 +82,7 @@ class DiagramNode:
             "healthReason": self.health_reason,
             "inCycle": self.in_cycle,
             "layer": self.layer,
+            "layerReason": self.layer_reason,
             "properties": self.properties,
         }
 
@@ -94,6 +97,9 @@ class DiagramEdge:
     edge_type: str = "imports"  # "imports" | "inherits" | "calls" | "contains"
     weight: int = 1
     is_cycle: bool = False
+    # Up to a few real source references behind an aggregated edge
+    # ({"file", "line", "target", "relationship"}); empty for legacy graphs.
+    evidence: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -104,6 +110,7 @@ class DiagramEdge:
             "type": self.edge_type,
             "weight": self.weight,
             "isCycle": self.is_cycle,
+            "evidence": self.evidence,
         }
 
 
@@ -119,6 +126,8 @@ class DiagramResult:
     drilldown_targets: list[dict[str, str]] = field(default_factory=list)
     omitted_nodes: int = 0
     omitted_edges: int = 0
+    # Files left out on purpose (vendor/build directories), reported not hidden.
+    excluded_files: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -131,6 +140,13 @@ class DiagramResult:
             "drilldownTargets": self.drilldown_targets,
             "omittedNodes": self.omitted_nodes,
             "omittedEdges": self.omitted_edges,
+            # Truncation is always disclosed: "Showing X of Y".
+            "truncated": self.omitted_nodes > 0 or self.omitted_edges > 0,
+            "shownNodes": len(self.nodes),
+            "totalNodes": len(self.nodes) + self.omitted_nodes,
+            "shownEdges": len(self.edges),
+            "totalEdges": len(self.edges) + self.omitted_edges,
+            "excludedFiles": self.excluded_files,
         }
 
 
@@ -288,17 +304,17 @@ def _top_level_module(path: str) -> str:
     return next((part for part in reversed(parts[:-1]) if part not in _GENERIC_CONTAINERS), "root")
 
 
-def _classify_layer_from_paths(file_paths: list[str]) -> str:
-    """Classify a module's architectural layer by examining the paths of all
-    files it contains.
+def _classify_layer_with_reason(file_paths: list[str]) -> tuple[str, str]:
+    """Classify a module's layer and say which path keywords decided it.
 
-    We collect every path segment across all contained files and score each
-    layer keyword.  The layer with the highest total score wins.  This works
-    for both:
-      • Repos where layer is in the module-directory name
-        (backend/cortex/chat/application/service.py → Application)
-      • Repos where layer is in a file-name suffix
-        (UserRepository.java, ChatService.java → Infrastructure / Application)
+    Every path segment (and filename token) across the module's files is
+    scored against ``_LAYER_KEYWORDS``; the best-scoring layer wins and the
+    reason lists the matched keywords. A module with no matching keyword is
+    ``Other`` with an explicit reason, never a guessed layer.
+
+    Examples:
+      • backend/cortex/chat/application/service.py → Application
+      • UserRepository.java, ChatService.java → Infrastructure / Application
     """
     segment_counts: dict[str, int] = defaultdict(int)
     for fp in file_paths:
@@ -313,20 +329,29 @@ def _classify_layer_from_paths(file_paths: list[str]) -> str:
                     segment_counts[token] += 1
 
     layer_score: dict[str, int] = defaultdict(int)
+    matched: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for keyword, layer in _LAYER_KEYWORDS:
         score = segment_counts.get(keyword, 0)
         if score:
             layer_score[layer] += score
+            matched[layer].append((keyword, score))
 
     if not layer_score:
-        return "Other"
+        return "Other", "no layer keyword found in any file path"
 
     # Return the layer with the highest score; break ties by layer order
     best_layer = max(
         layer_score.keys(),
         key=lambda l: (layer_score[l], -_LAYER_ORDER.index(l) if l in _LAYER_ORDER else -99),
     )
-    return best_layer
+    top = sorted(matched[best_layer], key=lambda item: (-item[1], item[0]))[:3]
+    reason = "matched path keywords: " + ", ".join(f"{k} ({n})" for k, n in top)
+    return best_layer, reason
+
+
+def _classify_layer_from_paths(file_paths: list[str]) -> str:
+    """Layer name only (see :func:`_classify_layer_with_reason`)."""
+    return _classify_layer_with_reason(file_paths)[0]
 
 
 def _detect_cycles_tarjan(adj: dict[str, set[str]]) -> list[list[str]]:
@@ -512,10 +537,13 @@ class LayeredDiagramGenerator:
 
         # ── Collect modules and their file/class/line counts ─────────────────
         module_files:  dict[str, list[GraphNode]] = defaultdict(list)
+        excluded_files = 0
         for f in self._files:
             mod = self._file_to_module.get(f.id, "other")
             if mod not in _skip:
                 module_files[mod].append(f)
+            else:
+                excluded_files += 1
 
         # ── Build DiagramNode objects ─────────────────────────────────────────
         pre_nodes: list[DiagramNode] = []
@@ -544,7 +572,7 @@ class LayeredDiagramGenerator:
 
             # Architectural layer using ALL file paths this module owns
             all_paths = self._module_file_paths.get(mod_name, [f.properties.get("path", "") for f in files])
-            layer = _classify_layer_from_paths([str(p) for p in all_paths])
+            layer, layer_reason = _classify_layer_with_reason([str(p) for p in all_paths])
 
             pre_nodes.append(DiagramNode(
                 id=f"mod_{mod_name}",
@@ -555,6 +583,7 @@ class LayeredDiagramGenerator:
                 function_count=fn_count,
                 line_count=line_count,
                 layer=layer,
+                layer_reason=layer_reason,
                 properties={"endpoint_count": endpoint_count, "module_path": self._canonical_module_paths[mod_name]},
             ))
 
@@ -571,6 +600,7 @@ class LayeredDiagramGenerator:
         # ── Aggregate cross-module IMPORTS/DEPENDS_ON edges ───────────────────
         # Count raw imports per (source_module, target_module) pair.
         pair_count: dict[tuple[str, str], int] = defaultdict(int)
+        pair_evidence: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for e in self._graph.edges:
             if e.relationship not in (
                 RelationshipType.IMPORTS,
@@ -584,10 +614,21 @@ class LayeredDiagramGenerator:
             if src_mod in _skip or tgt_mod in _skip:
                 continue
             pair_count[(src_mod, tgt_mod)] += 1
+            source_file = e.properties.get("source_file")
+            if source_file:
+                tgt_node = self._node_by_id.get(e.target_id)
+                line = e.properties.get("source_line")
+                pair_evidence[(src_mod, tgt_mod)].append({
+                    "file": str(source_file),
+                    "line": int(line) if isinstance(line, int) else None,
+                    "target": str(tgt_node.properties.get("path", tgt_node.label)) if tgt_node else "",
+                    "relationship": e.relationship.value,
+                })
 
         # Collapse bidirectional pairs: keep the dominant direction, mark ↔.
         seen_pairs: set[frozenset[str]] = set()
         collapsed: list[tuple[str, str, int, bool]] = []  # (src, tgt, count, bidir)
+        max_evidence = 3
 
         for (src, tgt), count in sorted(pair_count.items(), key=lambda item: (-item[1], item[0])):
             key = frozenset({src, tgt})
@@ -620,6 +661,10 @@ class LayeredDiagramGenerator:
                 label=label,
                 edge_type="imports",
                 weight=count,
+                evidence=sorted(
+                    pair_evidence.get((src, tgt), []),
+                    key=lambda ev: (ev["file"], ev["line"] or 0, ev["target"]),
+                )[:max_evidence],
             ))
             if len(edges) >= MAX_SYSTEM_EDGES:
                 break
@@ -682,6 +727,7 @@ class LayeredDiagramGenerator:
             drilldown_targets=drilldown,
             omitted_nodes=hidden_count,
             omitted_edges=len(collapsed) - len(edges),
+            excluded_files=excluded_files,
         )
 
     # ── Level 2: Module Detail ────────────────────────────────────────────────
@@ -821,9 +867,11 @@ class LayeredDiagramGenerator:
                 class_count=len(mod_classes),
             ))
 
-        for ext_mod, count in sorted(
+        ranked_external = sorted(
             external_counts.items(), key=lambda item: (-item[1], item[0])
-        )[:8]:
+        )
+        hidden_external = max(0, len(ranked_external) - 8)
+        for ext_mod, count in ranked_external[:8]:
             ext_id = f"ext_{ext_mod}"
             nodes.append(DiagramNode(
                 id=ext_id,
@@ -872,6 +920,8 @@ class LayeredDiagramGenerator:
                 {"label": module_name, "level": "module", "module": module_name},
             ],
             drilldown_targets=drilldown,
+            omitted_nodes=hidden_external,
+            omitted_edges=hidden_external,
         )
 
     # ── Level 3: Class Detail ─────────────────────────────────────────────────

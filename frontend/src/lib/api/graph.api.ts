@@ -49,3 +49,27 @@ export async function getGraphEdges(
   const response = await apiClient.get<GraphEdge[]>('/graph/relationships', { params });
   return response.data;
 }
+
+/**
+ * Honest reference-resolution split for one analysis.
+ * `internal_resolution_rate` is null (never 100%) when there are no internal
+ * references; `available` is false for analyses made before this existed.
+ */
+export interface ReferenceMetrics {
+  available: boolean;
+  internal_resolved: number;
+  internal_ambiguous: number;
+  internal_unresolved: number;
+  internal_total: number;
+  external_references: number;
+  references_not_analyzed_cap: number;
+  internal_resolution_rate: number | null;
+}
+
+/**
+ * GET /api/v1/graph/jobs/:jobId/reference-metrics
+ */
+export async function getReferenceMetrics(jobId: string): Promise<ReferenceMetrics> {
+  const response = await apiClient.get<ReferenceMetrics>(`/graph/jobs/${jobId}/reference-metrics`);
+  return response.data;
+}

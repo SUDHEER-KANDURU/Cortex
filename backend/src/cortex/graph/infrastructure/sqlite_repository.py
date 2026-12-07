@@ -16,7 +16,12 @@ from cortex.graph.domain.entities import (
     RelationshipType,
 )
 from cortex.graph.domain.interfaces import AbstractGraphRepository
-from cortex.schema.models import GraphNodeModel, GraphEdgeModel
+from cortex.graph.domain.references import (
+    GraphReference,
+    ReferenceKind,
+    Resolution,
+)
+from cortex.schema.models import GraphNodeModel, GraphEdgeModel, GraphReferenceModel
 from shared.exceptions import InfrastructureError, ValidationError
 import structlog
 import json
@@ -207,6 +212,92 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                     f"Failed to bulk-save {len(edges)} edges: {e}"
                 )
 
+    async def save_references_bulk(self, references: list[GraphReference]) -> None:
+        """Persist non-edge references for a job (idempotent upsert by id)."""
+        if not references:
+            return
+        async with self._session_factory() as session:
+            try:
+                rows = [
+                    {
+                        "id": r.id,
+                        "job_id": r.job_id,
+                        "source_node_id": r.source_node_id,
+                        "source_file": r.source_file,
+                        "source_line": r.source_line,
+                        "kind": r.kind.value,
+                        "target_name": r.target_name[:300],
+                        "resolution": r.resolution.value,
+                        "reason": r.reason,
+                        "candidates": json.dumps(list(r.candidates)),
+                    }
+                    for r in references
+                ]
+                await session.execute(
+                    text(
+                        "INSERT INTO graph_references "
+                        "(id, job_id, source_node_id, source_file, source_line, kind, "
+                        "target_name, resolution, reason, candidates) "
+                        "VALUES (:id, :job_id, :source_node_id, :source_file, :source_line, "
+                        ":kind, :target_name, :resolution, :reason, :candidates) "
+                        "ON CONFLICT(id) DO UPDATE SET resolution=excluded.resolution, "
+                        "reason=excluded.reason, candidates=excluded.candidates "
+                        "WHERE graph_references.job_id=excluded.job_id"
+                    ),
+                    rows,
+                )
+                await session.commit()
+                logger.info(
+                    "references_bulk_saved",
+                    job_id=references[0].job_id,
+                    count=len(references),
+                )
+            except Exception as e:
+                await session.rollback()
+                raise InfrastructureError(
+                    f"Failed to bulk-save {len(references)} references: {e}"
+                )
+
+    async def get_references_by_job(
+        self,
+        job_id: str,
+        resolution: Resolution | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[GraphReference]:
+        """Return stored references for a job (newest schema; legacy jobs: [])."""
+        async with self._session_factory() as session:
+            query = select(GraphReferenceModel).where(GraphReferenceModel.job_id == job_id)
+            if resolution is not None:
+                query = query.where(GraphReferenceModel.resolution == resolution.value)
+            query = query.order_by(
+                GraphReferenceModel.source_file,
+                GraphReferenceModel.source_line,
+                GraphReferenceModel.id,
+            ).limit(max(1, min(limit, 1000))).offset(max(0, offset))
+            result = await session.execute(query)
+            out: list[GraphReference] = []
+            for m in result.scalars().all():
+                cands = m.candidates
+                if isinstance(cands, str):
+                    try:
+                        cands = json.loads(cands)
+                    except Exception:
+                        cands = []
+                out.append(GraphReference(
+                    id=m.id,
+                    job_id=m.job_id,
+                    source_node_id=m.source_node_id,
+                    source_file=m.source_file or "",
+                    source_line=m.source_line,
+                    kind=ReferenceKind(m.kind),
+                    target_name=m.target_name,
+                    resolution=Resolution(m.resolution),
+                    reason=m.reason,
+                    candidates=tuple(cands or ()),
+                ))
+            return out
+
     async def save_node(self, node: GraphNode) -> GraphNode:
         async with self._session_factory() as session:
             try:
@@ -373,6 +464,11 @@ class SQLiteGraphRepository(AbstractGraphRepository):
                 )
                 edge_count = edge_count_result.scalar_one()
 
+                await session.execute(
+                    delete(GraphReferenceModel).where(
+                        GraphReferenceModel.job_id == job_id
+                    )
+                )
                 # Delete edges first (foreign key constraint)
                 await session.execute(
                     delete(GraphEdgeModel).where(

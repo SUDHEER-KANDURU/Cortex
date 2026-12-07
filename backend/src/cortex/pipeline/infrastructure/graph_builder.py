@@ -2,7 +2,9 @@
 Takes ParsedFile objects from the AST parser and creates
 GraphNode and GraphEdge domain entities for persistent storage."""
 
+import builtins as _builtins
 import hashlib
+import sys
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -14,6 +16,16 @@ from cortex.graph.domain.entities import (
     NodeType,
     RelationshipType,
 )
+from cortex.graph.domain.reference_metrics import (
+    ReferenceMetrics,
+    compute_reference_metrics,
+)
+from cortex.graph.domain.references import (
+    GraphReference,
+    ReferenceKind,
+    Resolution,
+    make_reference_id,
+)
 from cortex.pipeline.infrastructure.ast_parser import (
     ParsedClass,
     ParsedFile,
@@ -22,6 +34,18 @@ from cortex.pipeline.infrastructure.ast_parser import (
 from cortex.pipeline.infrastructure.symbol_table import SymbolTable
 
 logger = structlog.get_logger()
+
+#: Edge types created from a source reference (CONTAINS/TESTS are structural
+#: or filename heuristics, not references).
+_REFERENCE_EDGES = frozenset({
+    RelationshipType.CALLS,
+    RelationshipType.IMPORTS,
+    RelationshipType.INHERITS,
+    RelationshipType.IMPLEMENTS,
+})
+
+_PY_BUILTINS = frozenset(dir(_builtins))
+_PY_STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
 
 
 @dataclass
@@ -34,6 +58,21 @@ class GraphBuildResult:
     stats: dict = field(default_factory=dict)
     # O(1) node lookup by id — populated by GraphBuilder.build()
     node_by_id: dict = field(default_factory=dict)
+    # Every reference that did NOT become an internal edge (external,
+    # ambiguous, unresolved). Each source reference is an edge OR one of these.
+    references: list[GraphReference] = field(default_factory=list)
+    # References that resolved to their own source (recursion, self-import):
+    # resolved, but no self-loop edge is created.
+    resolved_without_edge: int = 0
+    # References skipped by a per-function or parser cap (never silent).
+    not_analyzed_cap: int = 0
+
+    def reference_metrics(self) -> ReferenceMetrics:
+        resolved = self.resolved_without_edge
+        for edge in self.edges:
+            if edge.relationship in _REFERENCE_EDGES and edge.properties.get("resolution") == "resolved":
+                resolved += int(edge.properties.get("reference_count", 1) or 1)
+        return compute_reference_metrics(resolved, self.references, self.not_analyzed_cap)
 
     def node_count(self) -> int:
         return len(self.nodes)
@@ -173,6 +212,11 @@ class GraphBuilder:
                 relationship=RelationshipType.CONTAINS,
             ))
 
+        # Evidence used to tell an internal reference that failed to resolve
+        # from one that is positively external (stdlib/third-party/builtin).
+        internal_segments, internal_pairs = self._internal_path_index(parsed_files)
+        external_names_by_file: dict[str, set[str]] = {}
+
         # Step 4 — Create class and function nodes and import edges
         for parsed_file in parsed_files:
             file_node = file_nodes[parsed_file.path]
@@ -230,10 +274,13 @@ class GraphBuilder:
             # reference is counted as unresolved, never fabricated (Req 3.2).
             resolved_imports = 0
             unresolved_imports = 0
-            seen_import_targets: set[str] = set()
+            import_edges: dict[str, GraphEdge] = {}
+            external_names = external_names_by_file.setdefault(parsed_file.path, set())
+            language = parsed_file.language.value
             for imp in parsed_file.imports:
                 if not imp.module:
                     continue
+                line = imp.line if imp.line and imp.line > 0 else None
                 resolved = symbol_table.resolve_import(
                     imp.module,
                     from_file=parsed_file.path,
@@ -247,18 +294,52 @@ class GraphBuilder:
                         target_node = self._node_index.get(
                             self._make_id("file", resolved.file)
                         )
-                if target_node is None or target_node.id == file_node.id:
+                if target_node is not None and target_node.id == file_node.id:
+                    # Resolves to itself: resolved, but a self-loop is not an edge.
+                    unresolved_imports += 1  # legacy counter semantics
+                    result.resolved_without_edge += 1
+                    continue
+                if target_node is None:
                     unresolved_imports += 1
+                    resolution, reason = self._classify_unresolved_import(
+                        imp.module, imp.is_relative, language,
+                        internal_segments, internal_pairs, symbol_table.path_aliases,
+                    )
+                    if resolution is Resolution.RESOLVED_EXTERNAL:
+                        external_names.update(n for n in imp.names if n)
+                        if imp.alias:
+                            external_names.add(imp.alias)
+                        external_names.add(imp.module.replace("/", ".").split(".")[-1])
+                    result.references.append(self._make_reference(
+                        source=file_node,
+                        source_file=parsed_file.path,
+                        source_line=line,
+                        kind=ReferenceKind.IMPORT,
+                        target_name=imp.module,
+                        resolution=resolution,
+                        reason=reason,
+                    ))
                     continue
-                if target_node.id in seen_import_targets:
+                existing = import_edges.get(target_node.id)
+                if existing is not None:
+                    # Another import statement of the same file: one edge,
+                    # counted as one more resolved reference.
+                    existing.properties["reference_count"] = int(
+                        existing.properties.get("reference_count", 1)
+                    ) + 1
                     continue
-                seen_import_targets.add(target_node.id)
                 resolved_imports += 1
-                result.edges.append(self._create_edge(
+                edge = self._create_edge(
                     source=file_node,
                     target=target_node,
                     relationship=RelationshipType.IMPORTS,
-                ))
+                    source_file=parsed_file.path,
+                    source_line=line,
+                    reason="import_resolved",
+                    confidence=1.0,
+                )
+                import_edges[target_node.id] = edge
+                result.edges.append(edge)
 
             # Honest per-file evidence of import-graph completeness (Req 3.4).
             file_node.properties["resolved_imports"] = resolved_imports
@@ -285,20 +366,29 @@ class GraphBuilder:
                 class_by_file_name.setdefault((file_path, n.label), n)
                 class_nodes_by_name[n.label].append(n)
 
-        def _resolve_base(base_name: str, from_file: str) -> GraphNode | None:
+        def _resolve_base(
+            base_name: str, from_file: str
+        ) -> tuple[GraphNode | None, str, float, tuple[str, ...]]:
             # 1. Same-file definition wins outright — no ambiguity possible.
             same_file = class_by_file_name.get((from_file, base_name))
             if same_file is not None:
-                return same_file
+                return same_file, "same_file_class", 1.0, ()
             # 2. Repo-wide unique definition (distinct across a single file).
             candidates = class_nodes_by_name.get(base_name, [])
             distinct_files = {str(c.properties.get("file", "") or "") for c in candidates}
             if len(candidates) >= 1 and len(distinct_files) == 1:
-                return candidates[0]
+                return candidates[0], "repo_unique_class", 0.8, ()
             # Ambiguous (same name in multiple files) → refuse to guess.
-            return None
+            if len(distinct_files) > 1:
+                names = tuple(sorted(
+                    f"{c.properties.get('file', '')}::{c.label}" for c in candidates
+                ))
+                return None, "multiple_candidates", 0.0, names
+            return None, "no_candidate", 0.0, ()
 
         for parsed_file in parsed_files:
+            file_externals = external_names_by_file.get(parsed_file.path, set())
+            is_python = parsed_file.language.value == "python"
             for parsed_class in parsed_file.classes:
                 class_node = class_by_file_name.get(
                     (parsed_file.path, parsed_class.name)
@@ -306,22 +396,48 @@ class GraphBuilder:
                 if not class_node:
                     continue
                 for base in parsed_class.base_classes:
-                    base_node = _resolve_base(base, parsed_file.path)
-                    if base_node is None or base_node.id == class_node.id:
+                    base_node, reason, confidence, candidates = _resolve_base(
+                        base, parsed_file.path
+                    )
+                    if base_node is None:
+                        short = base.split(".")[-1]
+                        if base in file_externals or short in file_externals:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "imported_external", ()
+                        elif candidates:
+                            resolution, why, cands = Resolution.AMBIGUOUS, reason, candidates
+                        elif is_python and short in _PY_BUILTINS:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "builtin", ()
+                        else:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "no_internal_definition", ()
+                        result.references.append(self._make_reference(
+                            source=class_node,
+                            source_file=parsed_file.path,
+                            source_line=parsed_class.line_start,
+                            kind=ReferenceKind.INHERIT,
+                            target_name=base,
+                            resolution=resolution,
+                            reason=why,
+                            candidates=cands,
+                        ))
+                        continue
+                    if base_node.id == class_node.id:
+                        result.resolved_without_edge += 1
                         continue
                     # If base is an interface/protocol, use IMPLEMENTS.
-                    if base_node.node_type == NodeType.INTERFACE:
-                        result.edges.append(self._create_edge(
-                            source=class_node,
-                            target=base_node,
-                            relationship=RelationshipType.IMPLEMENTS,
-                        ))
-                    else:
-                        result.edges.append(self._create_edge(
-                            source=class_node,
-                            target=base_node,
-                            relationship=RelationshipType.INHERITS,
-                        ))
+                    relationship = (
+                        RelationshipType.IMPLEMENTS
+                        if base_node.node_type == NodeType.INTERFACE
+                        else RelationshipType.INHERITS
+                    )
+                    result.edges.append(self._create_edge(
+                        source=class_node,
+                        target=base_node,
+                        relationship=relationship,
+                        source_file=parsed_file.path,
+                        source_line=parsed_class.line_start,
+                        reason=reason,
+                        confidence=confidence,
+                    ))
 
         # Step 9 — Add CALLS edges from function call targets
         # ── Scoped, collision-safe call resolution ───────────────────────────
@@ -343,8 +459,12 @@ class GraphBuilder:
 
         for parsed_file in parsed_files:
             file_path = parsed_file.path
+            file_externals = external_names_by_file.get(file_path, set())
+            is_python = parsed_file.language.value == "python"
             for fn in parsed_file.all_functions():
                 if not fn.calls:
+                    # Unique targets dropped by the parser cap are still counted.
+                    result.not_analyzed_cap += int(getattr(fn, "calls_dropped", 0) or 0)
                     continue
                 source_node_id = self._make_id("fn", f"{file_path}.{fn.qualified_name()}")
                 source_node = self._node_index.get(source_node_id)
@@ -352,39 +472,85 @@ class GraphBuilder:
                     continue
 
                 parent_class = fn.parent_class or ""
-                resolved_targets: set[str] = set()
+                call_edges: dict[str, GraphEdge] = {}
                 unresolved = 0
+                call_sites = getattr(fn, "call_sites", {}) or {}
+                result.not_analyzed_cap += int(getattr(fn, "calls_dropped", 0) or 0)
 
-                for raw_call in fn.calls:
-                    resolved = symbol_table.resolve(
+                for index, raw_call in enumerate(fn.calls):
+                    line = call_sites.get(raw_call) or None
+                    outcome = symbol_table.resolve_detailed(
                         raw_call,
                         from_file=file_path,
                         imports=imports_by_file.get(file_path, set()),
                         parent_class=parent_class,
                     )
+                    resolved = outcome.target
                     target = None
                     if resolved is not None:
                         target = self._node_index.get(
                             self._make_id("fn", f"{resolved.file}.{resolved.qualified_name}")
                         )
-                    if target is None or target.id == source_node.id:
-                        if resolved is None or target is None:
-                            unresolved += 1
+                        if target is None:
+                            # Calling a class/enum is a constructor call: link to
+                            # the type node instead of dropping the reference.
+                            target = self._node_index.get(
+                                self._make_id("class", f"{resolved.file}.{resolved.qualified_name}")
+                            )
+
+                    if resolved is None or target is None:
+                        unresolved += 1
+                        short = raw_call.split(".")[-1]
+                        if resolved is not None:
+                            resolution, why, cands = Resolution.UNRESOLVED, "target_node_missing", ()
+                        elif raw_call in file_externals or short in file_externals:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "imported_external", ()
+                        elif outcome.candidates:
+                            resolution, why, cands = Resolution.AMBIGUOUS, outcome.reason, outcome.candidates
+                        elif is_python and short in _PY_BUILTINS:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "builtin", ()
+                        else:
+                            resolution, why, cands = Resolution.RESOLVED_EXTERNAL, "no_internal_definition", ()
+                        result.references.append(self._make_reference(
+                            source=source_node,
+                            source_file=file_path,
+                            source_line=line,
+                            kind=ReferenceKind.CALL,
+                            target_name=raw_call,
+                            resolution=resolution,
+                            reason=why,
+                            candidates=cands,
+                        ))
                         continue
-                    if target.id in resolved_targets:
+                    if target.id == source_node.id:
+                        # Recursion: resolved, but no self-loop edge.
+                        result.resolved_without_edge += 1
                         continue
-                    if len(resolved_targets) >= max_call_edges_per_fn:
+                    existing = call_edges.get(target.id)
+                    if existing is not None:
+                        existing.properties["reference_count"] = int(
+                            existing.properties.get("reference_count", 1)
+                        ) + 1
+                        continue
+                    if len(call_edges) >= max_call_edges_per_fn:
+                        # Cap reached: count everything not analyzed, never drop silently.
+                        result.not_analyzed_cap += len(fn.calls) - index
                         break
-                    resolved_targets.add(target.id)
-                    result.edges.append(self._create_edge(
+                    edge = self._create_edge(
                         source=source_node,
                         target=target,
                         relationship=RelationshipType.CALLS,
-                    ))
+                        source_file=file_path,
+                        source_line=line,
+                        reason=outcome.reason,
+                        confidence=outcome.confidence,
+                    )
+                    call_edges[target.id] = edge
+                    result.edges.append(edge)
 
                 # Record how many calls we could NOT resolve — honest evidence
                 # of graph incompleteness that the explainer uses for confidence.
-                source_node.properties["resolved_calls"] = len(resolved_targets)
+                source_node.properties["resolved_calls"] = len(call_edges)
                 source_node.properties["unresolved_calls"] = unresolved
 
         # Step 10 — Add TESTS edges from test files to modules they test
@@ -418,6 +584,14 @@ class GraphBuilder:
                             relationship=RelationshipType.TESTS,
                         ))
                         break
+
+        # Honest reference-resolution metrics, stored flat on the repository
+        # node so they persist and are served with the graph.
+        metrics = result.reference_metrics()
+        for key, value in metrics.as_dict().items():
+            if value is not None:
+                repo_node.properties[f"ref_{key}"] = value
+        repo_node.properties["ref_internal_rate_defined"] = metrics.internal_total > 0
 
         result.stats = result.summary()
         # Build the O(1) lookup dict so artifact generators don't need
@@ -579,15 +753,35 @@ class GraphBuilder:
         source: GraphNode,
         target: GraphNode,
         relationship: RelationshipType,
+        *,
+        source_file: str | None = None,
+        source_line: int | None = None,
+        reason: str | None = None,
+        confidence: float | None = None,
     ) -> GraphEdge:
-        """Record the evidence available at the originating node."""
-        source_path = source.properties.get("file") or source.properties.get("path")
-        source_line = source.properties.get("line")
-        provenance = {"source_node_id": source.id, "resolution": "resolved"}
-        if isinstance(source_path, str) and source.node_type not in {NodeType.REPOSITORY, NodeType.MODULE}:
-            provenance["source_file"] = source_path
+        """Create an edge carrying its evidence.
+
+        Structural edges record the originating node's declaration. Reference
+        edges (CALLS/IMPORTS/INHERITS/IMPLEMENTS) additionally record the
+        call-site ``source_file``/``source_line``, the deterministic
+        ``resolution_reason`` and ``confidence``, and a ``reference_count``
+        (how many source references this single edge stands for).
+        """
+        decl_path = source.properties.get("file") or source.properties.get("path")
+        decl_line = source.properties.get("line")
+        provenance: dict = {"source_node_id": source.id, "resolution": "resolved"}
+        if isinstance(decl_path, str) and source.node_type not in {NodeType.REPOSITORY, NodeType.MODULE}:
+            provenance["source_file"] = decl_path
+        if isinstance(decl_line, int) and decl_line > 0:
+            provenance["source_symbol_line"] = decl_line
+        if source_file:
+            provenance["source_file"] = source_file
         if isinstance(source_line, int) and source_line > 0:
-            provenance["source_symbol_line"] = source_line
+            provenance["source_line"] = source_line
+        if reason:
+            provenance["resolution_reason"] = reason
+            provenance["confidence"] = round(float(confidence or 0.0), 2)
+            provenance["reference_count"] = 1
         return GraphEdge(
             id=str(uuid.uuid4()),
             source_id=source.id,
@@ -596,6 +790,83 @@ class GraphBuilder:
             job_id=self._job_id,
             properties=provenance,
         )
+
+    def _make_reference(
+        self,
+        *,
+        source: GraphNode,
+        source_file: str,
+        source_line: int | None,
+        kind: ReferenceKind,
+        target_name: str,
+        resolution: Resolution,
+        reason: str,
+        candidates: tuple[str, ...] = (),
+    ) -> GraphReference:
+        return GraphReference(
+            id=make_reference_id(self._job_id, source.id, kind, target_name, source_line),
+            job_id=self._job_id,
+            source_node_id=source.id,
+            source_file=source_file,
+            source_line=source_line if source_line and source_line > 0 else None,
+            kind=kind,
+            target_name=target_name,
+            resolution=resolution,
+            reason=reason,
+            candidates=candidates,
+        )
+
+    @staticmethod
+    def _internal_path_index(
+        parsed_files: list[ParsedFile],
+    ) -> tuple[set[str], set[tuple[str, str]]]:
+        """Path segments and consecutive segment pairs that exist in the repo."""
+        segments: set[str] = set()
+        pairs: set[tuple[str, str]] = set()
+        for pf in parsed_files:
+            parts = [p for p in pf.path.replace("\\", "/").split("/") if p]
+            if not parts:
+                continue
+            last = parts[-1].rsplit(".", 1)[0]
+            parts = parts[:-1] + [last]
+            segments.update(parts)
+            pairs.update(zip(parts, parts[1:]))
+        return segments, pairs
+
+    @staticmethod
+    def _classify_unresolved_import(
+        module: str,
+        is_relative: bool,
+        language: str,
+        internal_segments: set[str],
+        internal_pairs: set[tuple[str, str]],
+        path_aliases: dict[str, str],
+    ) -> tuple[Resolution, str]:
+        """Decide whether an import that found no file is external or internal.
+
+        External requires positive evidence: a stdlib module, or a top-level
+        name/prefix that matches nothing in the repository. Relative imports
+        and anything that points into the repository stay UNRESOLVED.
+        """
+        if is_relative or module.startswith("."):
+            return Resolution.UNRESOLVED, "relative_import_not_found"
+        dotted = module.replace("/", ".").strip(".")
+        for alias in path_aliases:
+            key = alias.rstrip("/*").rstrip(".").replace("/", ".")
+            if key and (dotted == key or dotted.startswith(key + ".")):
+                return Resolution.UNRESOLVED, "alias_target_not_found"
+        parts = [p for p in dotted.split(".") if p]
+        if not parts:
+            return Resolution.UNRESOLVED, "empty_module"
+        if language == "python" and parts[0] in _PY_STDLIB:
+            return Resolution.RESOLVED_EXTERNAL, "stdlib"
+        if len(parts) == 1:
+            internal = parts[0] in internal_segments
+        else:
+            internal = (parts[0], parts[1]) in internal_pairs
+        if internal:
+            return Resolution.UNRESOLVED, "internal_module_not_found"
+        return Resolution.RESOLVED_EXTERNAL, "third_party_or_unknown_package"
 
     def _detect_modules(
         self,
