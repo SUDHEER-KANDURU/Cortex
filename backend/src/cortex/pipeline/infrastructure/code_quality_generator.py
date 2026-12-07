@@ -19,6 +19,9 @@ from collections import defaultdict
 
 from cortex.graph.domain.entities import GraphNode, NodeType, RelationshipType
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
+from cortex.pipeline.infrastructure.generator_utils import (
+    graph_is_tiny, insufficient_structure_report,
+)
 from cortex.pipeline.infrastructure.vibe_detector import VibeReport
 
 
@@ -81,6 +84,8 @@ class CodeQualityGenerator:
         vibe_report: VibeReport | None = None,
     ) -> str:
         """Generate code quality report as Markdown."""
+        if graph_is_tiny(graph):
+            return insufficient_structure_report("Code Quality", repo_name)
         result = self.analyze(graph, repo_name, vibe_report)
         return self._render_markdown(result)
 
@@ -127,7 +132,7 @@ class CodeQualityGenerator:
 
         # 6. Incorporate VibeReport findings (if available)
         if vibe_report:
-            vibe_findings = self._convert_vibe_findings(vibe_report)
+            vibe_findings = self._convert_vibe_findings(vibe_report, graph)
             all_findings.extend(vibe_findings)
 
         # Sort by severity
@@ -415,7 +420,10 @@ class CodeQualityGenerator:
                 category="testing",
                 severity="high",
                 title="No test files detected",
-                description=f"{len(source_files)} source files with zero test coverage.",
+                description=(
+                    f"{len(source_files)} source file nodes and no test file nodes; "
+                    "this is not a runtime coverage measurement."
+                ),
                 metric_name="test_file_count",
                 metric_value="0",
                 recommendation="Add tests for the highest-complexity modules first.",
@@ -424,8 +432,8 @@ class CodeQualityGenerator:
             findings.append(QualityFinding(
                 category="testing",
                 severity="medium",
-                title=f"Low test coverage: {len(test_files)} test files for {len(source_files)} source files",
-                description="Test-to-source ratio is below 0.2.",
+                title=f"Low test-file ratio: {len(test_files)} for {len(source_files)} source files",
+                description="The graph test-file ratio is below the configured 0.2 threshold.",
                 metric_name="test_ratio",
                 metric_value=f"{len(test_files)}/{len(source_files)}",
                 threshold=">= 0.3",
@@ -434,9 +442,15 @@ class CodeQualityGenerator:
 
         return findings
 
-    def _convert_vibe_findings(self, vibe_report: VibeReport) -> list[QualityFinding]:
+    def _convert_vibe_findings(
+        self, vibe_report: VibeReport, graph: GraphBuildResult
+    ) -> list[QualityFinding]:
         """Convert existing VibeReport flags to QualityFinding format."""
         findings: list[QualityFinding] = []
+        graph_files = {
+            str(node.properties.get("path", ""))
+            for node in graph.nodes_by_type(NodeType.FILE)
+        }
         _category_map = {
             "no_error_handling": "architecture",
             "duplicate_logic": "size",
@@ -451,6 +465,8 @@ class CodeQualityGenerator:
         }
 
         for flag in vibe_report.flags[:10]:
+            if flag.file_path not in graph_files or flag.line < 1:
+                continue
             category = _category_map.get(flag.pattern.value, "architecture")
             findings.append(QualityFinding(
                 category=category,

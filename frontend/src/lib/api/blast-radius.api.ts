@@ -11,6 +11,17 @@ export interface BlastRadiusNode {
   file_path: string;
   distance: number;
   relationship: string;
+  source_file: string;
+  source_line: number | null;
+}
+
+export interface PossibleDependent {
+  source_node_id: string;
+  source_label: string;
+  source_file: string;
+  source_line: number | null;
+  target_name: string;
+  candidates: string[];
 }
 
 export interface BlastRadiusData {
@@ -26,6 +37,13 @@ export interface BlastRadiusData {
   risk_score: number;
   risk_factors: string[];
   impact_paths: string[][];
+  possible_additional_dependents: PossibleDependent[];
+  max_depth: number;
+  shown_dependents: number;
+  total_dependents: number;
+  omitted_by_depth: number;
+  omitted_by_cap: number;
+  dependents_cap: number;
 }
 
 /** Get blast radius for a node */

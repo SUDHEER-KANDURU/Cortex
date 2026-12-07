@@ -2,14 +2,16 @@
 Analyzes parsed files and returns specific flags with explanations
 and fix suggestions for each detected pattern."""
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+
+import structlog
+from cortex.insights.application.file_classifier import FileCategory, FileClassifier
 from cortex.pipeline.infrastructure.ast_parser import (
     ParsedFile,
     ParsedFunction,
 )
-import re
-import structlog
 
 logger = structlog.get_logger()
 
@@ -37,6 +39,7 @@ class VibeFlag:
     message: str
     fix: str
     code_snippet: str = ""
+    confidence: str = "possible"
 
     def to_dict(self) -> dict:
         return {
@@ -47,6 +50,7 @@ class VibeFlag:
             "message": self.message,
             "fix": self.fix,
             "snippet": self.code_snippet,
+            "confidence": self.confidence,
         }
 
 
@@ -57,6 +61,8 @@ class VibeReport:
     flags: list[VibeFlag] = field(default_factory=list)
     files_analyzed: int = 0
     health_score: int = 100
+    files_excluded: int = 0
+    score_formula: str = "max(0, 100 - 8*high - 4*medium - low)"
 
     def high_severity(self) -> list[VibeFlag]:
         return [f for f in self.flags if f.severity == "high"]
@@ -93,13 +99,18 @@ class VibeReport:
             "",
             "## Summary",
             "",
-            f"| Severity | Count |",
-            f"|----------|-------|",
+            "| Severity | Count |",
+            "|----------|-------|",
             f"| 🔴 High | {len(self.high_severity())} |",
             f"| 🟡 Medium | {len(self.medium_severity())} |",
             f"| 🟢 Low | {len(self.low_severity())} |",
             f"| Total flags | {len(self.flags)} |",
             f"| Files analyzed | {self.files_analyzed} |",
+            f"| Files excluded | {self.files_excluded} |",
+            "",
+            f"Score formula: `{self.score_formula}` "
+            f"(high={len(self.high_severity())}, "
+            f"medium={len(self.medium_severity())}, low={len(self.low_severity())}).",
             "",
         ]
 
@@ -108,7 +119,7 @@ class VibeReport:
                 "## Result",
                 "",
                 "✅ No vibe code patterns detected. "
-                "This codebase looks clean.",
+                "This result is not proof that the codebase has no issues.",
                 "",
             ]
             return "\n".join(lines)
@@ -134,8 +145,10 @@ class VibeReport:
             icon = {"high": "🔴", "medium": "🟡", "low": "🟢"}.get(
                 flag.severity, "⚪"
             )
+            confidence_label = "Possible " if flag.confidence == "possible" else ""
+            pattern_label = flag.pattern.value.replace("_", " ").title()
             lines += [
-                f"### {icon} {flag.pattern.value.replace('_', ' ').title()}",
+                f"### {icon} {confidence_label}{pattern_label}",
                 "",
                 f"**File:** `{flag.file_path}` — line {flag.line}",
                 "",
@@ -166,7 +179,7 @@ class VibeReport:
         else:
             return (
                 "🔴 High risk — significant vibe code detected. "
-                "Review before shipping."
+                "this score is not a correctness measure."
             )
 
 
@@ -186,12 +199,19 @@ class VibeDetector:
         """Run all detectors on all parsed files."""
         report = VibeReport(
             repo_url=repo_url,
-            files_analyzed=len(parsed_files),
         )
 
+        classifier = FileClassifier()
         for parsed_file in parsed_files:
-            if parsed_file.has_errors():
+            category = classifier.classify(parsed_file.path).category
+            if parsed_file.has_errors() or parsed_file.is_test_file or category in {
+                FileCategory.TEST, FileCategory.GENERATED, FileCategory.VENDOR,
+                FileCategory.BUILD, FileCategory.ASSET, FileCategory.CONFIG,
+                FileCategory.DOCS, FileCategory.MIGRATION,
+            }:
+                report.files_excluded += 1
                 continue
+            report.files_analyzed += 1
 
             # Build the combined function list once per file and pass it
             # to every detector. Previously each detector called
@@ -282,8 +302,8 @@ class VibeDetector:
                         f"doing too much or needs a request object."
                     ),
                     fix=(
-                        f"Group related parameters into a dataclass "
-                        f"or typed dict. Pass that object instead."
+                        "Group related parameters into a dataclass "
+                        "or typed dict. Pass that object instead."
                     ),
                 ))
             elif param_count > 5:
@@ -505,3 +525,4 @@ class VibeDetector:
                         f"module and import it where needed."
                     ),
                 ))
+

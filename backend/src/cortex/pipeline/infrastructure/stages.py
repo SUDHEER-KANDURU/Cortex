@@ -246,10 +246,17 @@ class GraphBuildStage(AbstractPipelineStage):
 
             import asyncio
 
-            builder = GraphBuilder(job_id=context.job.id, repo_url=context.repo_url)
+            from cortex.pipeline.infrastructure.symbol_table import path_aliases_from_file_contents
+            builder = GraphBuilder(
+                job_id=context.job.id,
+                repo_url=context.repo_url,
+                path_aliases=path_aliases_from_file_contents(context.file_contents),
+            )
             # CPU-bound graph construction — offload to a worker thread so the
             # event loop stays responsive and status polling isn't blocked.
-            graph_result = await asyncio.to_thread(builder.build, context.parsed_files)
+            graph_result = await asyncio.to_thread(
+                builder.build, context.parsed_files, len(context.skipped_files)
+            )
 
             context.graph_result = graph_result
             context.node_count = graph_result.node_count()

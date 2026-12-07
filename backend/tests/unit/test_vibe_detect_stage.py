@@ -110,3 +110,22 @@ def test_hardcoded_values_no_duplicate_flags_for_secret_named_function() -> None
     assert len(_hardcoded_flags(report)) <= 1, (
         "must never emit duplicate HARDCODED_VALUES flags for one function"
     )
+
+
+def test_detector_excludes_tests_vendor_and_generated_files() -> None:
+    files = [
+        ParsedFile(path="src/source.py", language=Language.PYTHON, line_count=1),
+        ParsedFile(path="tests/test_source.py", language=Language.PYTHON, line_count=1),
+        ParsedFile(path="vendor/copied.py", language=Language.PYTHON, line_count=1),
+        ParsedFile(path="generated/client.py", language=Language.PYTHON, line_count=1),
+    ]
+    report = VibeDetector().analyze(files, "https://github.com/example/repo")
+    assert report.files_analyzed == 1
+    assert report.files_excluded == 3
+
+
+def test_detector_discloses_score_inputs() -> None:
+    report = VibeDetector().analyze([], "https://github.com/example/repo")
+    markdown = report.to_markdown()
+    assert "high=0, medium=0, low=0" in markdown
+    assert report.health_score == 100

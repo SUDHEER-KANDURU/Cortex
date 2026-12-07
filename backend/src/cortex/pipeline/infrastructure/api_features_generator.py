@@ -17,6 +17,9 @@ from collections import defaultdict
 
 from cortex.graph.domain.entities import GraphNode, NodeType, RelationshipType
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
+from cortex.pipeline.infrastructure.generator_utils import (
+    graph_is_tiny, insufficient_structure_report,
+)
 
 
 @dataclass
@@ -74,6 +77,8 @@ class APIFeaturesGenerator:
 
     def generate(self, graph: GraphBuildResult, repo_name: str) -> str:
         """Generate full API features analysis as Markdown."""
+        if graph_is_tiny(graph):
+            return insufficient_structure_report("API Features", repo_name)
         result = self.analyze(graph, repo_name)
         return self._render_markdown(result)
 
@@ -183,7 +188,7 @@ class APIFeaturesGenerator:
         decorators = str(ep_node.properties.get("decorators", "") or "").lower()
         analysis.has_auth_decorator = any(
             kw in decorators
-            for kw in ("auth", "login_required", "permission", "jwt", "token", "depends")
+            for kw in ("auth", "login_required", "permission", "jwt", "token")
         )
         analysis.has_validation = any(
             kw in decorators
@@ -296,32 +301,22 @@ class APIFeaturesGenerator:
 
         lines.append(f"# API Features — {result.repo_name}")
         lines.append("")
-        lines.append(
-            "> **What is an API?** An API (Application Programming Interface) is how "
-            "this software communicates with the outside world. Think of endpoints as "
-            "\"doors\" into the application — each one accepts a specific type of request "
-            "and returns a specific type of response. Understanding the API tells you "
-            "what this system can DO."
-        )
+        lines.append("> Endpoint counts and properties below come from graph endpoint nodes.")
         lines.append("")
 
         if result.total_endpoints == 0:
-            lines.append("_No API endpoints detected in this repository._")
+            lines.append("_No API endpoint nodes were detected in the analyzed graph._")
             lines.append("")
             lines.append(
-                "This may mean the project doesn't expose HTTP endpoints, "
-                "or the endpoints use patterns not yet detected by Cortex "
-                "(currently supports: FastAPI, Flask, Express, Django, Spring decorators)."
+                "This graph contains no endpoint nodes. Parsing gaps and unsupported route syntax "
+                "are not distinguished by this result."
             )
             return "\n".join(lines)
 
         # ── Summary ──────────────────────────────────────────────────────────
         lines.append("## At a Glance")
         lines.append("")
-        lines.append(
-            f"This application exposes **{result.total_endpoints} endpoints** — "
-            f"that's {result.total_endpoints} different operations the outside world can ask it to perform."
-        )
+        lines.append(f"Graph endpoint nodes: **{result.total_endpoints}**.")
         lines.append("")
         lines.append("| What | Count | Meaning |")
         lines.append("|------|-------|---------|")
@@ -342,9 +337,9 @@ class APIFeaturesGenerator:
         lines.append("")
         doc_emoji = "✅" if result.documented_ratio >= 0.7 else ("⚠️" if result.documented_ratio >= 0.4 else "❌")
         auth_emoji = "✅" if result.auth_ratio >= 0.7 else ("⚠️" if result.auth_ratio >= 0.3 else "❌")
-        lines.append(f"- {doc_emoji} **Documentation:** {result.documented_ratio:.0%} of endpoints have descriptions explaining what they do")
-        lines.append(f"- {auth_emoji} **Security:** {result.auth_ratio:.0%} of endpoints require authentication (identity verification)")
-        lines.append(f"- **Average Complexity:** {result.avg_complexity} (lower is simpler; above 10 means hard to maintain)")
+        lines.append(f"- {doc_emoji} **Docstring flag:** {result.documented_ratio:.0%} of endpoint nodes have a docstring flag")
+        lines.append(f"- {auth_emoji} **Auth-like decorator text:** {result.auth_ratio:.0%} have a matching marker; enforcement is not verified")
+        lines.append(f"- **Average recorded complexity:** {result.avg_complexity}")
         if result.async_ratio > 0:
             lines.append(f"- **Async:** {result.async_ratio:.0%} use modern async patterns (better performance under load)")
         lines.append("")
@@ -353,7 +348,7 @@ class APIFeaturesGenerator:
         if result.issues:
             lines.append("## ⚠ Issues Found")
             lines.append("")
-            lines.append("These are potential problems Cortex detected in the API design:")
+            lines.append("These deterministic signals use endpoint graph properties:")
             lines.append("")
             for issue in result.issues:
                 lines.append(f"- {issue}")
@@ -405,18 +400,13 @@ class APIFeaturesGenerator:
         lines.append("## Overall Assessment")
         lines.append("")
         lines.append(
-            "> **What does this mean?** Below is Cortex's assessment of how well "
-            "this API is designed. A well-designed API is easier to use, more secure, "
-            "and less likely to break when changes are made."
+            "> Ratios come from endpoint graph properties; runtime behavior is not verified."
         )
         lines.append("")
 
-        if result.documented_ratio >= 0.8:
-            lines.append("✅ **Documentation:** Excellent — most endpoints explain what they do, making it easy for developers to use this API correctly.")
-        elif result.documented_ratio >= 0.5:
-            lines.append("⚠️ **Documentation:** Partial — some endpoints have descriptions but many don't. New developers may struggle to understand what each endpoint does.")
-        else:
-            lines.append("❌ **Documentation:** Poor — most endpoints lack any description. This makes the API hard to use without reading the source code.")
+        lines.append(
+            f"**Endpoint documentation signal:** {result.documented_ratio:.0%} recorded."
+        )
         lines.append("")
 
         if result.async_ratio >= 0.8:
@@ -425,10 +415,10 @@ class APIFeaturesGenerator:
             lines.append("⚠ **Async:** Mixed sync/async handlers — consider standardizing")
         lines.append("")
 
-        if result.auth_ratio >= 0.7:
-            lines.append("✓ **Authentication:** Most endpoints are protected")
-        elif result.auth_ratio < 0.3 and result.total_endpoints > 3:
-            lines.append("⚠ **Authentication:** Few endpoints have auth decorators detected")
+        lines.append(
+            f"**Auth-like decorator ratio:** {result.auth_ratio:.0%}; "
+            "enforcement is not verified."
+        )
         lines.append("")
 
         return "\n".join(lines)

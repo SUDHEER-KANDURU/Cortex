@@ -30,6 +30,7 @@ from cortex.pipeline.infrastructure.ast_parser import (
     Language,
     LanguageParser,
     ParsedClass,
+    ParsedCall,
     ParsedFile,
     ParsedFunction,
     ParsedImport,
@@ -503,6 +504,7 @@ class TreeSitterParser(LanguageParser):
         we do not also emit its methods as free functions.
         """
         spec = self._spec
+        go_methods: list[ParsedFunction] = []
 
         def visit(node: Node, enclosing_class: str | None) -> None:
             ntype = node.type
@@ -518,6 +520,23 @@ class TreeSitterParser(LanguageParser):
                 imp = self._parse_import(node, source)
                 if imp is not None:
                     result.imports.append(imp)
+                return
+
+            if spec.language == Language.GO and ntype == "method_declaration":
+                receiver = node.child_by_field_name("receiver")
+                receiver_type = self._find_child(
+                    receiver, {"type_identifier", "pointer_type"}
+                ) if receiver is not None else None
+                if receiver_type is not None and receiver_type.type == "pointer_type":
+                    receiver_type = self._find_child(receiver_type, {"type_identifier"})
+                parent = self._text(receiver_type, source).lstrip("*") if receiver_type else ""
+                method = self._parse_function(
+                    node, source, file_path, is_method=True, parent_class=parent or None
+                )
+                if parent:
+                    go_methods.append(method)
+                else:
+                    result.functions.append(method)
                 return
 
             if ntype in spec.interface_nodes:
@@ -552,6 +571,16 @@ class TreeSitterParser(LanguageParser):
                 visit(child, enclosing_class)
 
         visit(root, None)
+        if go_methods:
+            classes = {cls.name: cls for cls in result.classes}
+            for method in go_methods:
+                parent = classes.get(method.parent_class or "")
+                if parent is not None:
+                    parent.methods.append(method)
+                else:
+                    # Keep the parsed method as a named function instead of
+                    # silently discarding it when the receiver type is absent.
+                    result.functions.append(method)
 
 
     # ── Container (class / interface / enum / struct / impl) ─────────────────
@@ -787,7 +816,8 @@ class TreeSitterParser(LanguageParser):
         decorators = self._decorators_before(node, source)
 
         call_lines: dict[str, int] = {}
-        branch_count, calls = self._complexity_and_calls(node, source, call_lines)
+        call_references: list[ParsedCall] = []
+        branch_count, calls = self._complexity_and_calls(node, source, call_lines, call_references)
         cyclomatic = 1 + branch_count
         unique_calls = list(dict.fromkeys(calls))
         nesting = self._nesting_depth(node)
@@ -812,6 +842,7 @@ class TreeSitterParser(LanguageParser):
             call_count=len(calls),
             calls=unique_calls[:20],
             call_sites={c: call_lines[c] for c in unique_calls[:20] if call_lines.get(c)},
+            call_references=call_references[:20],
             calls_dropped=max(0, len(unique_calls) - 20),
             is_test=is_test,
             is_endpoint=is_endpoint,
@@ -877,6 +908,7 @@ class TreeSitterParser(LanguageParser):
         node: Node,
         source: bytes,
         call_lines: dict[str, int] | None = None,
+        call_references: list[ParsedCall] | None = None,
     ) -> tuple[int, list[str]]:
         """Count decision points (McCabe) and collect call targets in one walk.
 
@@ -906,17 +938,24 @@ class TreeSitterParser(LanguageParser):
                     if op is not None and self._text(op, source) in {"&&", "||", "and", "or"}:
                         branch_count += 1
                 if child.type in spec.call_nodes:
-                    target = self._call_target(child, source)
+                    target, receiver = self._call_details(child, source)
                     if target:
                         calls.append(target)
                         if call_lines is not None:
                             call_lines.setdefault(target, child.start_point[0] + 1)
+                        if call_references is not None:
+                            call_references.append(ParsedCall(
+                                target, receiver, child.start_point[0] + 1
+                            ))
                 walk(child)
 
         walk(node)
         return branch_count, calls
 
     def _call_target(self, node: Node, source: bytes) -> str | None:
+        return self._call_details(node, source)[0]
+
+    def _call_details(self, node: Node, source: bytes) -> tuple[str | None, str | None]:
         field_name = self._spec.call_target_field
         callee = node.child_by_field_name(field_name)
         if callee is None and node.type == "macro_invocation":
@@ -925,14 +964,15 @@ class TreeSitterParser(LanguageParser):
             # C# invocation_expression stores callee as first named child.
             callee = node.named_children[0] if node.named_children else None
         if callee is None:
-            return None
+            return None, None
         text = self._text(callee, source)
-        # Reduce member access to the final segment (obj.method -> method).
+        receiver = None
         for sep in (".", "::", "->"):
             if sep in text:
-                text = text.split(sep)[-1]
+                receiver, text = text.rsplit(sep, 1)
+                break
         text = text.strip()
-        return text or None
+        return text or None, receiver.strip() if receiver else None
 
     def _nesting_depth(self, node: Node) -> int:
         """Maximum block-nesting depth inside the function body."""

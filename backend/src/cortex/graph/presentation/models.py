@@ -106,6 +106,7 @@ class ReferenceMetricsResponse(BaseModel):
     internal_total: int = 0
     external_references: int = 0
     references_not_analyzed_cap: int = 0
+    coverage_gaps: int = 0
     internal_resolution_rate: float | None = None
 
 

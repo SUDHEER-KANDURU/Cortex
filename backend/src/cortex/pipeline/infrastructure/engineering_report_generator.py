@@ -23,6 +23,7 @@ from collections import defaultdict
 
 from cortex.graph.domain.entities import GraphNode, NodeType, RelationshipType
 from cortex.pipeline.infrastructure.graph_builder import GraphBuildResult
+from cortex.pipeline.infrastructure.generator_utils import graph_is_tiny, insufficient_structure_report
 
 
 @dataclass
@@ -69,6 +70,8 @@ class EngineeringReportGenerator:
 
     def generate(self, graph: GraphBuildResult, repo_name: str) -> str:
         """Generate the full engineering report as Markdown."""
+        if graph_is_tiny(graph):
+            return insufficient_structure_report("Engineering Report", repo_name)
         result = self.analyze(graph, repo_name)
         return self._render_markdown(result)
 
@@ -544,18 +547,18 @@ class EngineeringReportGenerator:
         lines.append("")
 
         if r.detected_patterns:
-            lines.append(f"**Design patterns found:** {', '.join(r.detected_patterns)}")
-            lines.append("(These are proven architectural solutions the developers chose to use)")
+            lines.append(f"**Name-based pattern hints (heuristic):** {', '.join(r.detected_patterns)}")
+            lines.append("(Names and graph structure matched these patterns; intent is not verified.)")
             lines.append("")
         if r.detected_layers:
-            lines.append(f"**Architecture style:** {' → '.join(r.detected_layers)} layering")
+            lines.append(f"**Path-derived layer labels:** {' → '.join(r.detected_layers)} layering")
             lines.append("(Code is organized into layers where each layer has a specific job)")
             lines.append("")
 
         # Key metrics box with plain explanations
-        lines.append("### Health Metrics")
+        lines.append("### Graph Metrics")
         lines.append("")
-        lines.append("| What we measured | Score | What it means |")
+        lines.append("| Graph metric | Recorded value |")
         lines.append("|-----------------|-------|--------------|")
         lines.append("|-----------------|-------|--------------|")
         # Complexity assessment
